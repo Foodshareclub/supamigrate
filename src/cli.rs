@@ -358,6 +358,18 @@ pub enum ConfigCommands {
         #[arg(long)]
         db_password: String,
 
+        /// Custom database host (for example, the Supabase Supavisor session pooler)
+        #[arg(long)]
+        db_host: Option<String>,
+
+        /// Custom database port (defaults to 5432)
+        #[arg(long)]
+        db_port: Option<u16>,
+
+        /// Custom database user (Supabase pooler uses postgres.{project_ref})
+        #[arg(long)]
+        db_user: Option<String>,
+
         /// Service role key (for storage operations)
         #[arg(long)]
         service_key: Option<String>,

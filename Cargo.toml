@@ -2,13 +2,11 @@
 name = "supamigrate"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.88"
 authors = ["Foodshare <hello@foodshare.club>"]
 description = "A fast CLI tool for migrating and backing up Supabase projects - database, storage, and edge functions"
 license = "Apache-2.0"
 repository = "https://github.com/Foodshareclub/supamigrate"
-homepage = "https://github.com/Foodshareclub/supamigrate"
-documentation = "https://docs.rs/supamigrate"
 keywords = ["supabase", "postgresql", "migration", "backup", "cli"]
 categories = ["command-line-utilities", "database"]
 readme = "README.md"
@@ -40,7 +38,6 @@ console = "0.15"
 
 # Utilities
 url = "2.5"
-uuid = { version = "1.11", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 tempfile = "3.14"
 futures = "0.3"
@@ -53,11 +50,6 @@ tar = "0.4"
 # Unix utilities (for root detection)
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-assert_cmd = "2.0"
-predicates = "3.1"
-tokio-test = "0.4"
 
 [profile.release]
 lto = true

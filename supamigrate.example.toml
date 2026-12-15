@@ -5,6 +5,11 @@
 [projects.production]
 project_ref = "your-project-ref"          # From Supabase dashboard URL
 db_password = "your-database-password"    # Database password
+# IPv4-only network or connection pooler? Use the Supavisor session pooler
+# (find the host in Supabase Dashboard -> Connect -> Session pooler):
+# db_host = "aws-0-<region>.pooler.supabase.com"
+# db_port = 5432                           # session mode (pg_dump needs 5432, not 6543)
+# db_user = "postgres.your-project-ref"
 service_key = "your-service-role-key"     # Service role JWT (not anon key)
 access_token = "sbp_xxxxxxxxxxxxx"        # Personal access token (for secrets) - get at supabase.com/dashboard/account/tokens
 

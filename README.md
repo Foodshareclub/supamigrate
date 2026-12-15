@@ -1,7 +1,6 @@
 # Supamigrate
 
 [![Pipeline](https://github.com/Foodshareclub/supamigrate/actions/workflows/pipeline.yml/badge.svg)](https://github.com/Foodshareclub/supamigrate/actions/workflows/pipeline.yml)
-[![Crates.io](https://img.shields.io/crates/v/supamigrate.svg)](https://crates.io/crates/supamigrate)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Supabase](https://img.shields.io/badge/Built%20for-Supabase-3ECF8E?logo=supabase&logoColor=white)](https://supabase.com)
 
@@ -12,7 +11,7 @@ A fast, cross-platform CLI tool for migrating and backing up [Supabase](https://
 - **One command** — Migrate entire projects between environments
 - **Complete backups** — Database, storage, edge functions, RLS policies
 - **CI/CD ready** — Automate daily backups to S3/R2/MinIO
-- **Cross-platform** — Pre-built binaries for Linux, macOS, Windows
+- **Cross-platform** — Builds for Linux, macOS, Windows
 - **Secure** — SBOM, attestations, no credentials stored in code
 
 ## Features
@@ -29,32 +28,22 @@ A fast, cross-platform CLI tool for migrating and backing up [Supabase](https://
 
 ## Installation
 
-### Pre-built Binaries
+### Build from Source
 
-Download from [GitHub Releases](https://github.com/Foodshareclub/supamigrate/releases):
+Pre-built release binaries and a crates.io package are not published yet.
+Install directly from the GitHub repository with Rust 1.88 or newer:
 
 ```bash
-# macOS (Apple Silicon)
-curl -fsSL https://github.com/Foodshareclub/supamigrate/releases/latest/download/supamigrate-darwin-aarch64.tar.gz | tar xz
-sudo mv supamigrate /usr/local/bin/
-
-# macOS (Intel)
-curl -fsSL https://github.com/Foodshareclub/supamigrate/releases/latest/download/supamigrate-darwin-x86_64.tar.gz | tar xz
-sudo mv supamigrate /usr/local/bin/
-
-# Linux (x86_64)
-curl -fsSL https://github.com/Foodshareclub/supamigrate/releases/latest/download/supamigrate-linux-x86_64.tar.gz | tar xz
-sudo mv supamigrate /usr/local/bin/
-
-# Linux (ARM64)
-curl -fsSL https://github.com/Foodshareclub/supamigrate/releases/latest/download/supamigrate-linux-aarch64.tar.gz | tar xz
-sudo mv supamigrate /usr/local/bin/
+cargo install --git https://github.com/Foodshareclub/supamigrate --locked
 ```
 
-### From Cargo
+Or build a release binary manually:
 
 ```bash
-cargo install supamigrate
+git clone https://github.com/Foodshareclub/supamigrate.git
+cd supamigrate
+cargo build --release --locked
+sudo mv target/release/supamigrate /usr/local/bin/
 ```
 
 ### Prerequisites
@@ -73,6 +62,35 @@ choco install postgresql
 ```
 
 > **Note:** Supamigrate automatically detects your Supabase PostgreSQL version and finds a compatible local `pg_dump` binary. If you have multiple PostgreSQL versions installed, it will select the right one.
+
+### Connection Pooling and IPv4-Only Networks
+
+The default database host `db.<project_ref>.supabase.co` resolves to IPv6. If your
+network has no IPv6 route (for example, GitHub Actions runners or some office
+networks), `pg_dump` fails with `No route to host`. Use the Supabase Supavisor
+**session pooler** instead of the direct host:
+
+```toml
+[projects.production]
+project_ref = "your-project-ref"
+db_password = "your-db-password"
+# From Supabase Dashboard -> Connect -> Session pooler
+db_host = "aws-0-<region>.pooler.supabase.com"
+db_port = 5432
+db_user = "postgres.your-project-ref"
+```
+
+Or add the project with the CLI:
+
+```bash
+supamigrate config add --alias production --project-ref your-project-ref \
+  --db-password your-db-password \
+  --db-host aws-0-<region>.pooler.supabase.com --db-port 5432 \
+  --db-user postgres.your-project-ref
+```
+
+Use port `5432` (session mode). Transaction mode on port `6543` does not support
+the session features `pg_dump` and schema restores need.
 
 ## Quick Start
 
@@ -201,8 +219,7 @@ jobs:
     steps:
       - name: Install supamigrate
         run: |
-          curl -fsSL https://github.com/Foodshareclub/supamigrate/releases/latest/download/supamigrate-linux-x86_64.tar.gz | tar xz
-          sudo mv supamigrate /usr/local/bin/
+          cargo install --git https://github.com/Foodshareclub/supamigrate --locked
           sudo apt-get install -y postgresql-client
 
       - name: Create config
@@ -237,6 +254,9 @@ jobs:
 
 To use the included GitHub Actions backup pipeline with a self-hosted Supabase instance, go to your repository's actions secrets:
 `https://github.com/<your-username>/<your-repo>/settings/secrets/actions`
+
+For IPv4-only networks, set `db_host`, `db_port = 5432`, and `db_user = "postgres.<project_ref>"`
+in `supamigrate.toml` as described in [Connection Pooling and IPv4-Only Networks](#connection-pooling-and-ipv4-only-networks).
 
 #### Secrets to Configure
 
@@ -327,7 +347,7 @@ git tag v0.1.0
 git push origin main --tags
 ```
 
-The pipeline automatically builds binaries for 6 platforms, generates SBOM, and publishes to crates.io.
+The pipeline is configured to build binaries for 6 platforms and generate an SBOM. No tagged release or crates.io package has been published yet; publishing additionally requires the `CARGO_REGISTRY_TOKEN` secret and the `crates-io` environment.
 
 ## Security
 
