@@ -155,7 +155,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23
 
       - name: Audit vulnerabilities
         # Fail closed: any non-ignored vulnerability — or a broken
@@ -761,10 +763,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install tools
-        run: |
-          cargo install cargo-audit --locked
-          cargo install cargo-deny --locked
-          cargo install cargo-license --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23,cargo-deny,cargo-license
 
       - name: Generate license report
         run: |
