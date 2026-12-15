@@ -11,14 +11,23 @@ pub fn run(args: ConfigArgs) -> Result<()> {
             alias,
             project_ref,
             db_password,
+            db_host,
+            db_port,
+            db_user,
             service_key,
             access_token,
         } => add_project(
             &alias,
-            &project_ref,
-            &db_password,
-            service_key,
-            access_token,
+            ProjectConfig {
+                project_ref,
+                db_password,
+                service_key,
+                db_host,
+                db_port,
+                db_user,
+                api_url: None,
+                access_token,
+            },
         ),
         ConfigCommands::List => list_projects(),
         ConfigCommands::Show => show_config(),
@@ -48,13 +57,7 @@ fn init_config(output: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn add_project(
-    alias: &str,
-    project_ref: &str,
-    db_password: &str,
-    service_key: Option<String>,
-    access_token: Option<String>,
-) -> Result<()> {
+fn add_project(alias: &str, project: ProjectConfig) -> Result<()> {
     let config_path = std::path::Path::new("./supamigrate.toml");
 
     let mut config = if config_path.exists() {
@@ -63,16 +66,7 @@ fn add_project(
         Config::default()
     };
 
-    let project = ProjectConfig {
-        project_ref: project_ref.to_string(),
-        db_password: db_password.to_string(),
-        service_key,
-        db_host: None,
-        db_port: None,
-        api_url: None,
-        access_token,
-    };
-
+    let project_ref = project.project_ref.clone();
     config.add_project(alias.to_string(), project);
     config.save(config_path)?;
 
@@ -164,6 +158,9 @@ fn show_config() -> Result<()> {
         }
         if let Some(port) = &project.db_port {
             println!("    db_port: {}", port);
+        }
+        if let Some(user) = &project.db_user {
+            println!("    db_user: {}", user);
         }
     }
 

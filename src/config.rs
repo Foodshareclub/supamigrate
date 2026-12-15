@@ -38,6 +38,10 @@ pub struct ProjectConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub db_port: Option<u16>,
 
+    /// Custom database user (defaults to postgres; Supabase pooler uses postgres.{project_ref})
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_user: Option<String>,
+
     /// Custom API URL (defaults to https://{project_ref}.supabase.co)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
@@ -144,18 +148,41 @@ impl Config {
     }
 }
 
+/// Percent-encode a PostgreSQL URI userinfo component (RFC 3986 unreserved set).
+fn encode_userinfo(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
 impl ProjectConfig {
     /// Get the database connection URL
+    ///
+    /// The default host is the IPv6-only direct Supabase host. Set `db_host`,
+    /// `db_port`, and `db_user` to use the Supavisor session pooler on
+    /// IPv4-only networks (for example, host `aws-0-<region>.pooler.supabase.com`,
+    /// port 5432, user `postgres.<project_ref>`).
     pub fn db_url(&self) -> String {
         let host = self
             .db_host
             .clone()
             .unwrap_or_else(|| format!("db.{}.supabase.co", self.project_ref));
         let port = self.db_port.unwrap_or(5432);
+        let user = self.db_user.as_deref().unwrap_or("postgres");
 
         format!(
-            "postgres://postgres:{}@{}:{}/postgres",
-            self.db_password, host, port
+            "postgres://{}:{}@{}:{}/postgres",
+            encode_userinfo(user),
+            encode_userinfo(&self.db_password),
+            host,
+            port
         )
     }
 
@@ -180,12 +207,16 @@ impl ProjectConfig {
 /// Generate a sample config file
 pub fn generate_sample_config() -> String {
     r#"# Supamigrate Configuration
-# https://github.com/foodshare-club/supamigrate
+# https://github.com/Foodshareclub/supamigrate
 
 # Define your Supabase projects here
 [projects.production]
 project_ref = "your-prod-project-ref"
 db_password = "your-db-password"
+# For IPv4-only networks, use the Supabase Supavisor session pooler:
+# db_host = "aws-0-<region>.pooler.supabase.com"
+# db_port = 5432
+# db_user = "postgres.your-prod-project-ref"
 service_key = "your-service-role-key"  # Optional, needed for storage
 access_token = "sbp_xxx"  # Optional, needed for secrets (https://supabase.com/dashboard/account/tokens)
 
@@ -215,4 +246,53 @@ excluded_schemas = [
 ]
 "#
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project() -> ProjectConfig {
+        ProjectConfig {
+            project_ref: "abcdefghijklmnop".to_string(),
+            db_password: "secret".to_string(),
+            service_key: None,
+            db_host: None,
+            db_port: None,
+            db_user: None,
+            api_url: None,
+            access_token: None,
+        }
+    }
+
+    #[test]
+    fn db_url_uses_direct_host_and_postgres_user_by_default() {
+        assert_eq!(
+            project().db_url(),
+            "postgres://postgres:secret@db.abcdefghijklmnop.supabase.co:5432/postgres"
+        );
+    }
+
+    #[test]
+    fn db_url_supports_supabase_session_pooler() {
+        let mut p = project();
+        p.db_host = Some("aws-0-eu-central-1.pooler.supabase.com".to_string());
+        p.db_port = Some(5432);
+        p.db_user = Some("postgres.abcdefghijklmnop".to_string());
+        assert_eq!(
+            p.db_url(),
+            "postgres://postgres.abcdefghijklmnop:secret@aws-0-eu-central-1.pooler.supabase.com:5432/postgres"
+        );
+    }
+
+    #[test]
+    fn db_url_encodes_reserved_characters_in_credentials() {
+        let mut p = project();
+        p.db_user = Some("user@example".to_string());
+        p.db_password = "p@ss:w/rd".to_string();
+        assert_eq!(
+            p.db_url(),
+            "postgres://user%40example:p%40ss%3Aw%2Frd@db.abcdefghijklmnop.supabase.co:5432/postgres"
+        );
+    }
 }

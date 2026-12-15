@@ -113,6 +113,8 @@ fn detect_linux_distro() -> Option<String> {
 fn is_root() -> bool {
     #[cfg(unix)]
     {
+        // SAFETY: geteuid has no preconditions and does not dereference memory.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { libc::geteuid() == 0 }
     }
     #[cfg(windows)]

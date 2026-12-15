@@ -73,7 +73,7 @@ jobs:
       sha_short: ${{ steps.sha.outputs.sha_short }}
       build_date: ${{ steps.date.outputs.build_date }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -118,7 +118,7 @@ jobs:
     name: Lint
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -150,12 +150,14 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23
 
       - name: Audit vulnerabilities
         # Fail closed: any non-ignored vulnerability — or a broken
@@ -204,7 +206,7 @@ jobs:
           mv audit-report.json backup/security/
 
       - name: Upload audit report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: security-audit
           path: backup/
@@ -217,21 +219,48 @@ jobs:
     name: Secrets Scan
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
       - name: TruffleHog scan
-        uses: trufflesecurity/trufflehog@main
-        with:
-          path: ./
-          extra_args: --only-verified
-        continue-on-error: true
+        # The self-hosted runner has no Docker daemon. Run the pinned release
+        # binary and verify its SHA-256 against the checksum pinned here.
+        run: |
+          set -euo pipefail
+          version="3.100.1"
+          case "$(uname -m)" in
+            x86_64) arch="amd64"; sha256="b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69" ;;
+            aarch64|arm64) arch="arm64"; sha256="017b4f2124199c164579caff85c07839be1c79f6e5908b0f1dd3bccc775c6452" ;;
+            *) echo "::error::Unsupported architecture for TruffleHog: $(uname -m)"; exit 1 ;;
+          esac
+          asset="trufflehog_${version}_linux_${arch}.tar.gz"
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+          curl -fsSL "https://github.com/trufflesecurity/trufflehog/releases/download/v${version}/${asset}" -o "${workdir}/${asset}"
+          echo "${sha256}  ${workdir}/${asset}" | sha256sum -c -
+          tar -xzf "${workdir}/${asset}" -C "${workdir}" trufflehog
+          "${workdir}/trufflehog" --no-update git "file://${PWD}" --results=verified --fail
 
       - name: Gitleaks scan
+        # The self-hosted runner has no Docker daemon. Run the pinned release
+        # binary and verify its SHA-256 against the checksum pinned here.
         run: |
-          docker run --rm -v "$PWD:/repo" -w /repo \
-            ghcr.io/gitleaks/gitleaks:v8.28.0 detect --source . --redact --verbose
+          set -euo pipefail
+          version="8.28.0"
+          case "$(uname -m)" in
+            x86_64) arch="x64"; sha256="a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb" ;;
+            aarch64|arm64) arch="arm64"; sha256="eff65261156100e5d94a6b3dec313d532fddfe19ae1590bf7a2b4f2699128356" ;;
+            *) echo "::error::Unsupported architecture for Gitleaks: $(uname -m)"; exit 1 ;;
+          esac
+          asset="gitleaks_${version}_linux_${arch}.tar.gz"
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${asset}" -o "${workdir}/${asset}"
+          echo "${sha256}  ${workdir}/${asset}" | sha256sum -c -
+          tar -xzf "${workdir}/${asset}" -C "${workdir}" gitleaks
+          "${workdir}/gitleaks" version
+          "${workdir}/gitleaks" detect --source . --redact --verbose
 
   # ---------------------------------------------------------------------------
   # SAST (Static Application Security Testing)
@@ -243,13 +272,30 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Semgrep scan
+        # The self-hosted runner has no Docker daemon. Use a pinned standalone
+        # uv binary to run the pinned Semgrep release without system packages.
         run: |
-          docker run --rm -v "$PWD:/src" semgrep/semgrep:latest \
-            semgrep scan --config p/rust --error
-        continue-on-error: true
+          set -euo pipefail
+          uv_version="0.13.15"
+          semgrep_version="1.189.0"
+          case "$(uname -m)" in
+            x86_64) uv_arch="x86_64"; uv_sha="0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab" ;;
+            aarch64|arm64) uv_arch="aarch64"; uv_sha="9c7ffc5ef480251577f6388ef1c09b5d717a61df5b23bdbd03ebf63ee9102767" ;;
+            *) echo "::error::Unsupported architecture for uv: $(uname -m)"; exit 1 ;;
+          esac
+          uv_dir="uv-${uv_arch}-unknown-linux-gnu"
+          asset="${uv_dir}.tar.gz"
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+          curl -fsSL "https://github.com/astral-sh/uv/releases/download/${uv_version}/${asset}" -o "${workdir}/${asset}"
+          echo "${uv_sha}  ${workdir}/${asset}" | sha256sum -c -
+          tar -xzf "${workdir}/${asset}" -C "$workdir"
+          UV_CACHE_DIR="${workdir}/uv-cache" UV_PYTHON_INSTALL_DIR="${workdir}/python" \
+            "${workdir}/${uv_dir}/uv" run --no-project --with "semgrep==${semgrep_version}" \
+            semgrep scan --config p/rust --error --metrics=off
 
 # ===========================================================================
 # 🧪 STAGE 2: TEST
@@ -270,7 +316,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -292,7 +338,7 @@ jobs:
     needs: [lint]
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -318,7 +364,7 @@ jobs:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Upload coverage artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-report
           path: |
@@ -333,7 +379,7 @@ jobs:
     name: Fuzz
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@nightly
 
@@ -400,7 +446,7 @@ jobs:
             cross: false
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -475,7 +521,7 @@ jobs:
 
       - name: Generate attestation
         if: runner.os != 'Windows' && needs.metadata.outputs.is_release == 'true'
-        uses: actions/attest-build-provenance@v1
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: supamigrate-${{ matrix.name }}.tar.gz
 
@@ -487,7 +533,7 @@ jobs:
           mv sbom-${{ matrix.name }}.spdx.json backup/builds/${{ needs.metadata.outputs.version }}/ 2>/dev/null || true
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-${{ matrix.name }}
           path: backup/
@@ -510,12 +556,12 @@ jobs:
       release_url: ${{ steps.release.outputs.url }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           pattern: build-*
@@ -633,7 +679,7 @@ jobs:
     environment: crates-io
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -682,8 +728,10 @@ jobs:
 
       - name: Slack notification
         if: vars.SLACK_ENABLED == 'true'
-        uses: slackapi/slack-github-action@v1
+        uses: slackapi/slack-github-action@v3
         with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
           payload: |
             {
               "text": "${{ needs.release.result == 'success' && '✅' || '❌' }} Supamigrate v${{ needs.metadata.outputs.version }} - ${{ needs.release.result }}",
@@ -697,8 +745,6 @@ jobs:
                 }
               ]
             }
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         continue-on-error: true
 
   # ---------------------------------------------------------------------------
@@ -712,15 +758,14 @@ jobs:
       security-events: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install tools
-        run: |
-          cargo install cargo-audit --locked
-          cargo install cargo-deny --locked
-          cargo install cargo-license --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23,cargo-deny,cargo-license
 
       - name: Generate license report
         run: |
@@ -760,7 +805,7 @@ jobs:
         run: cargo tree --all-features > dependencies.txt
 
       - name: Upload compliance reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: compliance-reports
           path: |
@@ -819,7 +864,7 @@ jobs:
           ls -lh dumps/
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backup-database
           path: dumps/*.dump
@@ -883,7 +928,7 @@ jobs:
           ls -lh dumps/
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backup-rls
           path: dumps/*.sql
@@ -956,7 +1001,7 @@ jobs:
           ls -lh dumps/
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backup-triggers
           path: dumps/*.sql
@@ -1005,7 +1050,7 @@ jobs:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backup-edge-functions
           path: dumps/*.tar.gz
@@ -1044,7 +1089,7 @@ jobs:
           ls -lh dumps/
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backup-auth
           path: dumps/*.json
@@ -1077,7 +1122,7 @@ jobs:
           ls -lh dumps/
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backup-secrets
           path: dumps/*.json
@@ -1126,7 +1171,7 @@ jobs:
           ls -lh dumps/
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backup-cron
           path: dumps/*.sql
@@ -1140,7 +1185,7 @@ jobs:
 
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dumps/
           pattern: backup-*
