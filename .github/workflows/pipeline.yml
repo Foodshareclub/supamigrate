@@ -66,6 +66,7 @@ jobs:
   metadata:
     name: Metadata
     runs-on: self-hosted
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
       is_release: ${{ steps.check.outputs.is_release }}
@@ -116,7 +117,8 @@ jobs:
   # ---------------------------------------------------------------------------
   lint:
     name: Lint
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
 
@@ -127,8 +129,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          # Self-hosted cache uploads can hang; restore existing caches only.
-          save-if: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -147,6 +148,7 @@ jobs:
   security:
     name: Security
     runs-on: self-hosted
+    timeout-minutes: 15
     permissions:
       contents: read
       security-events: write
@@ -219,6 +221,7 @@ jobs:
   secrets-scan:
     name: Secrets Scan
     runs-on: self-hosted
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
@@ -269,6 +272,7 @@ jobs:
   sast:
     name: SAST
     runs-on: self-hosted
+    timeout-minutes: 20
     permissions:
       contents: read
       security-events: write
@@ -306,6 +310,7 @@ jobs:
     needs: [lint]
     if: ${{ !inputs.skip_tests }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -337,7 +342,8 @@ jobs:
   coverage:
     name: Coverage
     needs: [lint]
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
 
@@ -349,8 +355,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          # Self-hosted cache uploads can hang; restore existing caches only.
-          save-if: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Generate coverage
         run: |
@@ -379,22 +384,32 @@ jobs:
   # ---------------------------------------------------------------------------
   fuzz:
     name: Fuzz
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
 
+      - name: Check for fuzz targets
+        id: targets
+        run: |
+          if [ -d "fuzz" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "No fuzz targets found, skipping"
+          fi
+
       - uses: dtolnay/rust-toolchain@nightly
+        if: steps.targets.outputs.enabled == 'true'
 
       - name: Install cargo-fuzz
+        if: steps.targets.outputs.enabled == 'true'
+        timeout-minutes: 10
         run: cargo install cargo-fuzz
 
       - name: Run fuzzer
-        run: |
-          if [ -d "fuzz" ]; then
-            cargo +nightly fuzz run fuzz_target -- -max_total_time=300
-          else
-            echo "No fuzz targets found, skipping"
-          fi
+        if: steps.targets.outputs.enabled == 'true'
+        run: cargo +nightly fuzz run fuzz_target -- -max_total_time=300
         continue-on-error: true
 
 # ===========================================================================
@@ -403,6 +418,7 @@ jobs:
   build:
     name: Build (${{ matrix.name }})
     needs: [metadata, lint, security, test]
+    timeout-minutes: 30
     if: |
       always() &&
       needs.lint.result == 'success' &&
@@ -492,10 +508,8 @@ jobs:
           mkdir -p dist
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp target/${{ matrix.target }}/release/supamigrate.exe dist/
-            BINARY="supamigrate.exe"
           else
             cp target/${{ matrix.target }}/release/supamigrate dist/
-            BINARY="supamigrate"
           fi
           cp README.md LICENSE dist/
 
@@ -755,6 +769,7 @@ jobs:
   compliance:
     name: Compliance
     runs-on: self-hosted
+    timeout-minutes: 20
     permissions:
       contents: read
       security-events: write
