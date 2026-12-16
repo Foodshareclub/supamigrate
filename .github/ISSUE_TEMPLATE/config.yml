@@ -1,1 +1,8 @@
-blank_issue: true
+blank_issues_enabled: true
+contact_links:
+  - name: GitHub Discussions
+    url: https://github.com/Foodshareclub/supamigrate/discussions
+    about: Ask questions and discuss ideas with the community.
+  - name: Report a security vulnerability
+    url: https://github.com/Foodshareclub/supamigrate/security/advisories/new
+    about: Report vulnerabilities privately. Do not open a public issue.

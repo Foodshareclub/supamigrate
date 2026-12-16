@@ -170,7 +170,7 @@ impl PgDump {
     }
 
     /// Check if pg_dump is available
-    fn check_available(&self) -> Result<()> {
+    pub fn check_available(&self) -> Result<()> {
         let output = Command::new(&self.binary_path).arg("--version").output();
 
         match output {

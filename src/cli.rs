@@ -136,6 +136,10 @@ pub struct BackupArgs {
     #[arg(long, default_value = "false", conflicts_with = "no_functions")]
     pub include_functions: bool,
 
+    /// Dry run - validate the backup plan without writing files
+    #[arg(long, default_value = "false")]
+    pub dry_run: bool,
+
     /// Schema only (no data)
     #[arg(long, default_value = "false")]
     pub schema_only: bool,
@@ -178,6 +182,10 @@ pub struct RestoreArgs {
     /// Include Supabase Vault secrets from backup
     #[arg(long, default_value = "false")]
     pub include_vault: bool,
+
+    /// Dry run - validate the backup and show what would be restored
+    #[arg(long, default_value = "false")]
+    pub dry_run: bool,
 
     /// Skip confirmation prompt
     #[arg(short = 'y', long, default_value = "false")]
@@ -482,6 +490,26 @@ mod tests {
             }
             _ => panic!("expected backup command"),
         }
+    }
+
+    #[test]
+    fn backup_and_restore_accept_dry_run_flags() {
+        let backup =
+            Cli::try_parse_from(["supamigrate", "backup", "--project", "prod", "--dry-run"])
+                .unwrap();
+        assert!(matches!(backup.command, Commands::Backup(args) if args.dry_run));
+
+        let restore = Cli::try_parse_from([
+            "supamigrate",
+            "restore",
+            "--from",
+            "backup",
+            "--to",
+            "staging",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(restore.command, Commands::Restore(args) if args.dry_run));
     }
 
     #[test]

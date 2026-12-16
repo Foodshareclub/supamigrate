@@ -1,5 +1,5 @@
 name: Feature request
-about: Suggest an idea for this project
+description: Suggest an idea for this project
 title: "[enhancement] "
 labels: [enhancement]
 body:
@@ -14,8 +14,12 @@ body:
     id: solution
     attributes:
       label: Proposed solution
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
   - type: dropdown
     id: platform
     attributes:
-      label: Platform
-      options: [Web, iOS, Android, Backend, Other]
+      label: Operating system
+      options: [Linux, macOS, Windows, All platforms, Other]

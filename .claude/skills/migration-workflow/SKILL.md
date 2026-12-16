@@ -71,6 +71,9 @@ Create local backups of a Supabase project:
 # Default backup: database + edge functions (requires access_token)
 supamigrate backup --project production --output ./backups/
 
+# Validate the plan without writing files
+supamigrate backup --project production --output ./backups/ --dry-run
+
 # Full backup (database + storage + edge functions + vault secrets)
 supamigrate backup --project production --output ./backups/ \
   --include-storage --include-vault
@@ -93,6 +96,9 @@ requested vault or storage component fails the backup.
 Restore from a local backup directory:
 
 ```bash
+# Validate the backup and plan without changing the target
+supamigrate restore --from ./backups/production_20260210_120000/ --to staging --dry-run
+
 # Restore database only
 supamigrate restore --from ./backups/production_20260210_120000/ --to staging
 
@@ -107,8 +113,10 @@ supamigrate restore --from ./backups/production_20260210_120000/ --to staging --
 
 Restore prompts for secret values if `--include-secrets` is used without
 `--secrets-file`. Storage buckets keep their recorded visibility and object
-content types; nested object paths are restored recursively. Restore has no
-`--dry-run` flag, so review the printed plan and use `--yes` only when certain.
+content types; nested object paths are restored recursively. Backup, migrate,
+and restore validate required credentials and local backup files before they
+prompt or change target data. Use `--dry-run` on restore to validate the backup
+without connecting to the target database.
 
 ## Workflow 4: Storage Sync
 
@@ -167,7 +175,7 @@ supamigrate secrets copy --from production --to staging
 
 ## Safety Rules
 
-1. **Always dry-run first** where supported (`migrate --dry-run` previews the plan; restore has no dry-run flag)
+1. **Always dry-run first** (`migrate`, `backup`, and `restore` support `--dry-run`)
 2. **Backup before restore** - Always create a backup before restoring to a project
 3. **Check target project** - Verify you're targeting the correct project (staging, not production!)
 4. **Vault secrets are sensitive** - Exported vault files contain decrypted secrets

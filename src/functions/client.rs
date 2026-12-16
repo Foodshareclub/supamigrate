@@ -65,7 +65,7 @@ pub struct FunctionFile {
     pub content: String,
 }
 
-fn validate_slug(slug: &str) -> Result<()> {
+pub(crate) fn validate_slug(slug: &str) -> Result<()> {
     if slug.is_empty()
         || slug.len() > 128
         || !slug

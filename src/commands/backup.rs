@@ -1,8 +1,8 @@
 use crate::cli::BackupArgs;
 use crate::commands::secrets::backup_secrets;
 use crate::commands::vault::backup_vault;
-use crate::config::Config;
-use crate::db::PgDump;
+use crate::config::{Config, ProjectConfig};
+use crate::db::{PgDump, VaultClient};
 use crate::functions::FunctionsClient;
 use crate::storage::{StorageClient, StorageTransfer};
 use crate::util::{
@@ -24,14 +24,15 @@ pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
     } else {
         config.defaults.compress_backups
     };
+    let include_functions = args.include_functions || !args.no_functions;
 
-    // Create output directory with timestamp
+    // Fail before creating output directories or running a long database dump.
+    validate_backup_plan(project, include_functions, args.include_storage)?;
+
+    // Plan the output directory path without creating it yet.
     let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
     let safe_project = sanitize_file_component(&args.project);
     let backup_dir = args.output.join(format!("{}_{}", safe_project, timestamp));
-    fs::create_dir_all(&backup_dir)?;
-
-    let include_functions = args.include_functions || !args.no_functions;
 
     println!("\n{} Backup Plan", style("📋").bold());
     println!("  Project: {} ({})", args.project, project.project_ref);
@@ -42,6 +43,26 @@ pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
     println!("  Include vault: {}", args.include_vault);
     println!("  Compress: {}", compress);
 
+    if args.dry_run {
+        println!(
+            "\n{} Dry run - configuration validated; no files will be written",
+            style("ℹ️").cyan()
+        );
+        return Ok(());
+    }
+
+    // Check runtime dependencies before creating output directories.
+    if args.include_vault {
+        let vault = VaultClient::new(project.database_target());
+        vault.is_vault_enabled()?;
+    }
+    let dump = PgDump::new(project.database_target())
+        .exclude_schemas(config.defaults.excluded_schemas.clone())
+        .schema_only(args.schema_only);
+    dump.check_available()?;
+
+    fs::create_dir_all(&backup_dir)?;
+
     // Database backup
     println!("\n{} Backing up database...", style("🗄️").bold());
 
@@ -50,10 +71,6 @@ pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
     } else {
         backup_dir.join("database.sql")
     };
-
-    let dump = PgDump::new(project.database_target())
-        .exclude_schemas(config.defaults.excluded_schemas.clone())
-        .schema_only(args.schema_only);
 
     if compress {
         let file = create_private_file(&dump_file)?;
@@ -252,6 +269,22 @@ pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
     Ok(())
 }
 
+fn validate_backup_plan(
+    project: &ProjectConfig,
+    include_functions: bool,
+    include_storage: bool,
+) -> Result<()> {
+    if include_functions && !project.has_access_token() {
+        bail!(
+            "Project requires access_token for edge functions backup. Add access_token to config or pass --no-functions."
+        );
+    }
+    if include_storage && !project.has_service_key() {
+        bail!("Project requires service_key for storage backup");
+    }
+    Ok(())
+}
+
 #[derive(serde::Serialize)]
 struct BackupMetadata {
     project_ref: String,
@@ -264,4 +297,85 @@ struct BackupMetadata {
     include_vault: bool,
     vault_count: usize,
     compressed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn project(access_token: Option<&str>, service_key: Option<&str>) -> ProjectConfig {
+        ProjectConfig {
+            project_ref: "abcdefghijklmnop".to_string(),
+            db_password: "secret".to_string(),
+            service_key: service_key.map(String::from),
+            db_host: None,
+            db_port: None,
+            db_user: None,
+            api_url: None,
+            access_token: access_token.map(String::from),
+        }
+    }
+
+    fn args(output: &Path) -> BackupArgs {
+        BackupArgs {
+            project: "prod".to_string(),
+            output: output.to_path_buf(),
+            include_storage: false,
+            include_vault: false,
+            no_functions: false,
+            include_functions: false,
+            dry_run: false,
+            schema_only: false,
+            compress: false,
+            no_compress: false,
+        }
+    }
+
+    fn config(project: ProjectConfig) -> Config {
+        let mut config = Config::default();
+        config.add_project("prod".to_string(), project);
+        config
+    }
+
+    #[test]
+    fn preflight_requires_access_token_for_default_functions() {
+        let result = validate_backup_plan(&project(None, None), true, false);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("access_token"));
+        assert!(validate_backup_plan(&project(Some("   "), None), true, false).is_err());
+        assert!(validate_backup_plan(&project(Some("token"), None), true, false).is_ok());
+    }
+
+    #[test]
+    fn preflight_allows_database_only_backup_without_token() {
+        assert!(validate_backup_plan(&project(None, None), false, false).is_ok());
+    }
+
+    #[test]
+    fn preflight_requires_service_key_for_storage() {
+        let result = validate_backup_plan(&project(None, None), false, true);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("service_key"));
+        assert!(validate_backup_plan(&project(None, Some("service-key")), false, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn failed_preflight_does_not_create_backup_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(project(None, None));
+        let result = run(args(dir.path()), &config).await;
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn dry_run_validates_without_creating_backup_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(project(Some("token"), None));
+        let mut backup_args = args(dir.path());
+        backup_args.dry_run = true;
+        run(backup_args, &config).await.unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }
