@@ -127,7 +127,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Self-hosted cache uploads can hang; restore existing caches only.
+          save-if: false
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -348,7 +349,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Self-hosted cache uploads can hang; restore existing caches only.
+          save-if: false
 
       - name: Generate coverage
         run: |
