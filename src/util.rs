@@ -6,6 +6,13 @@ use std::time::Duration;
 
 /// Percent-encode one URL path segment (RFC 3986 unreserved bytes only).
 pub fn encode_path_segment(value: &str) -> String {
+    // Keep literal dot segments from being normalized to another URL path.
+    if value == "." {
+        return "%2E".to_string();
+    }
+    if value == ".." {
+        return "%2E%2E".to_string();
+    }
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
@@ -186,10 +193,13 @@ mod tests {
     fn encodes_url_path_segments() {
         assert_eq!(encode_path_segment("my bucket"), "my%20bucket");
         assert_eq!(encode_path_segment("a/b?c#d"), "a%2Fb%3Fc%23d");
+        assert_eq!(encode_path_segment("."), "%2E");
+        assert_eq!(encode_path_segment(".."), "%2E%2E");
         assert_eq!(
             encode_object_path("folder/hello world#1.jpg"),
             "folder/hello%20world%231.jpg"
         );
+        assert_eq!(encode_object_path("../etc/passwd"), "%2E%2E/etc/passwd");
     }
 
     #[test]

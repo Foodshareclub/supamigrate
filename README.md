@@ -163,10 +163,19 @@ supamigrate backup --project production --no-functions
 # Full backup (database + storage + edge functions + vault secrets)
 supamigrate backup --project production --include-storage --include-vault
 
+# Preview backup and restore plans without writing files or changing data
+supamigrate backup --project production --dry-run
+supamigrate restore --from ./backup/production_20240115_120000 --to staging --dry-run
+
 # Restore to another project (include only the components you need)
 supamigrate restore --from ./backup/production_20240115_120000 --to staging \
   --include-storage --include-functions --include-secrets --include-vault
 ```
+
+`backup`, `migrate`, and `restore` validate required credentials, target
+prerequisites, and local backup files before they prompt or change target
+data. Use `--dry-run` to run the validation and show the plan without making
+changes.
 
 ### 4. Vault Secrets Management
 
@@ -363,7 +372,7 @@ export RUST_LOG=debug               # or use --verbose
 git clone https://github.com/Foodshareclub/supamigrate
 cd supamigrate
 cargo build
-cargo test
+cargo test --all-features
 ```
 
 ### Creating a Release
@@ -382,8 +391,9 @@ The pipeline is configured to build binaries for 6 platforms and generate an SBO
 
 ### Reporting Vulnerabilities
 
-Use GitHub's private vulnerability reporting:
-**Security → Advisories → New draft**
+See [SECURITY.md](SECURITY.md). Use GitHub's private vulnerability reporting:
+**Security → Advisories → New draft**. Do not open a public issue for a
+security report.
 
 ### Supply Chain Security
 
@@ -402,7 +412,7 @@ Use GitHub's private vulnerability reporting:
 
 ## Contributing
 
-We welcome contributions! See [CONTRIBUTING.md](docs/CONTRIBUTING.md) for development setup and guidelines.
+We welcome contributions! See [CONTRIBUTING.md](docs/CONTRIBUTING.md) for development setup and guidelines. By participating, you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
@@ -415,5 +425,7 @@ Built for the [Supabase](https://supabase.com) community.
 - [Report bugs](https://github.com/Foodshareclub/supamigrate/issues)
 - [Request features](https://github.com/Foodshareclub/supamigrate/issues)
 - [Discussions](https://github.com/Foodshareclub/supamigrate/discussions)
+- [Security policy](SECURITY.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
 
 Inspired by [Supa-Migrate](https://github.com/mansueli/Supa-Migrate) by [@mansueli](https://github.com/mansueli).

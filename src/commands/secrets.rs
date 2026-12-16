@@ -253,11 +253,11 @@ fn select_secrets_from_file(backup: &SecretsBackup, file_secrets: &[Secret]) -> 
         .collect()
 }
 
-/// Restore secrets from backup with interactive prompts or env file
+/// Restore secrets from backup with interactive prompts or pre-parsed env values
 pub async fn restore_secrets(
     backup: &SecretsBackup,
     target: &ProjectConfig,
-    secrets_file: Option<&Path>,
+    file_secrets: Option<&[Secret]>,
 ) -> Result<usize> {
     let access_token = target
         .access_token
@@ -268,11 +268,8 @@ pub async fn restore_secrets(
         return Ok(0);
     }
 
-    let secrets_to_create = if let Some(file) = secrets_file {
-        // Read from env file
-        let content = std::fs::read_to_string(file)?;
-        let file_secrets = parse_env_file(&content);
-        select_secrets_from_file(backup, &file_secrets)
+    let secrets_to_create = if let Some(file_secrets) = file_secrets {
+        select_secrets_from_file(backup, file_secrets)
     } else {
         // Interactive mode
         println!(

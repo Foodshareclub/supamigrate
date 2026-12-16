@@ -275,14 +275,28 @@ impl ProjectConfig {
             .to_string()
     }
 
+    /// Check whether the service key has a non-empty value.
+    pub fn has_service_key(&self) -> bool {
+        self.service_key
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+    }
+
+    /// Check whether the access token has a non-empty value.
+    pub fn has_access_token(&self) -> bool {
+        self.access_token
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+    }
+
     /// Check if storage operations are available
     pub fn has_storage_access(&self) -> bool {
-        self.service_key.is_some()
+        self.has_service_key()
     }
 
     /// Check if secrets/edge function operations are available
     pub fn has_secrets_access(&self) -> bool {
-        self.access_token.is_some()
+        self.has_access_token()
     }
 }
 
@@ -459,6 +473,22 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn blank_optional_credentials_are_not_configured() {
+        let mut p = project();
+        p.service_key = Some("   ".to_string());
+        p.access_token = Some(String::new());
+        assert!(!p.has_service_key());
+        assert!(!p.has_access_token());
+        assert!(!p.has_storage_access());
+        assert!(!p.has_secrets_access());
+
+        p.service_key = Some("service-key".to_string());
+        p.access_token = Some("access-token".to_string());
+        assert!(p.has_storage_access());
+        assert!(p.has_secrets_access());
     }
 
     #[test]

@@ -75,6 +75,7 @@ src/
 - **Vault secrets**: Direct SQL queries to `vault.decrypted_secrets` view
 - **Auth tokens**: `service_key` for project Storage API; `access_token` (personal access token) for Edge Functions and Secrets Management API
 - **Path safety**: Validate untrusted paths with `util::safe_relative_path` before joining to local directories
+- **Preflight safety**: `backup`, `migrate`, and `restore` validate required credentials, distinct migration projects, local backup components, and function metadata before prompts or target writes. `backup` and `restore` support `--dry-run`.
 
 ## Configuration
 

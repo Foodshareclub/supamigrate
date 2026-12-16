@@ -50,12 +50,13 @@ src/
 - `thiserror` for domain errors in `src/error.rs`.
 - `anyhow` for application-level errors and context in commands.
 - Fail closed: nonzero psql exit with `ON_ERROR_STOP=1`, storage errors counted and reported as command failures, requested vault/function/storage backup and restore failures propagate.
+- Preflight: commands validate required credentials, distinct migration projects, local backup files, and function metadata before prompts or target writes. `backup`, `migrate`, and `restore` support `--dry-run` for plan validation.
 
 ### Credentials and Path Safety
 - Database connections use `ProjectConfig::database_target()` and `DatabaseTarget::configure(&mut Command)`: password only via `PGPASSWORD`, host/user/port as separate args with `--no-password`. Never put passwords, connection URLs, or SQL containing secrets in argv or debug logs.
 - psql queries (vault, server version) send SQL through stdin with `-X`, `-q`, `-t`, `-A`, `-v ON_ERROR_STOP=1`.
 - `util::safe_relative_path` validates untrusted paths from storage objects, function tarballs, and backups before joining them to local directories.
-- `util::encode_path_segment` / `encode_object_path` encode Storage API paths; Management API project/slug URL segments are encoded too.
+- `util::encode_path_segment` / `encode_object_path` encode Storage API paths, including literal `.`/`..` segments; Management API project/slug URL segments are encoded too.
 - Config and sensitive files use `util::write_private_file` / `create_private_file` (`0600` on Unix).
 - API clients use `access_token` for Supabase Management API (functions + secrets) and `service_key` for project Storage API.
 

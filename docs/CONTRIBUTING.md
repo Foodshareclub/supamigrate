@@ -1,6 +1,7 @@
 # Contributing to Supamigrate
 
-Thanks for your interest in contributing! Here's how to get started.
+Thanks for your interest in contributing! Here's how to get started. By
+participating, you agree to follow the [Code of Conduct](../CODE_OF_CONDUCT.md).
 
 ## Development Setup
 
@@ -22,7 +23,7 @@ Thanks for your interest in contributing! Here's how to get started.
 
 4. **Run tests**
    ```bash
-   cargo test
+   cargo test --all-features
    ```
 
 ## Code Style
@@ -32,6 +33,7 @@ Thanks for your interest in contributing! Here's how to get started.
   `cargo clippy --all-targets --all-features -- -D warnings -D clippy::all -D clippy::pedantic -A clippy::module_name_repetitions`
 - Add tests for new functionality
 - Update documentation for user-facing changes
+- Validate inputs and credentials before a command prompts or changes target data
 
 ## Pull Request Process
 
@@ -39,6 +41,9 @@ Thanks for your interest in contributing! Here's how to get started.
 2. Make your changes with clear commit messages
 3. Ensure CI passes (fmt, clippy, tests)
 4. Open a PR with a description of changes
+
+Report security vulnerabilities privately through [SECURITY.md](../SECURITY.md),
+not in a public issue.
 
 ## Commit Messages
 
@@ -59,10 +64,10 @@ cargo test --all-features
 ```
 
 Unit tests cover config defaults and path handling, CLI argument validation,
-SQL transformation, command construction (password isolation and
-`ON_ERROR_STOP`), tar/path safety, and local recursive restore helpers. Tests
-that need live Supabase projects are not included; validate end-to-end changes
-against disposable projects before releasing.
+preflight and dry-run validation, SQL transformation, command construction
+(password isolation and `ON_ERROR_STOP`), tar/path safety, and local recursive
+restore helpers. Tests that need live Supabase projects are not included;
+validate end-to-end changes against disposable projects before releasing.
 
 ## Releasing
 
