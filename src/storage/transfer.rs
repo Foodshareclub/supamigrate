@@ -209,7 +209,7 @@ impl StorageTransfer {
         fs::create_dir_all(output_dir).await?;
         let path = output_dir.join(STORAGE_METADATA_FILE);
         let json = serde_json::to_string_pretty(metadata)?;
-        fs::write(path, json).await?;
+        crate::util::write_private_file(&path, json)?;
         Ok(())
     }
 
@@ -362,5 +362,32 @@ mod tests {
     fn human_bytes_formats_units() {
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(2048), "2.00 KB");
+    }
+
+    #[tokio::test]
+    async fn writes_private_storage_metadata_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = StorageClient::new("https://example.com".to_string(), "key".to_string());
+        let transfer = StorageTransfer::new(client);
+        let metadata = StorageBackupMetadata {
+            buckets: vec![BucketMetadata {
+                name: "avatars".to_string(),
+                public: true,
+                objects: vec![],
+            }],
+        };
+        transfer
+            .write_download_metadata(dir.path(), &metadata)
+            .await
+            .unwrap();
+        let path = dir.path().join(STORAGE_METADATA_FILE);
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("avatars"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

@@ -1,4 +1,5 @@
 use crate::cli::{StorageArgs, StorageCommands};
+use crate::commands::ensure_distinct_projects;
 use crate::config::Config;
 use crate::storage::client::mime_from_path;
 use crate::storage::{StorageClient, StorageTransfer, STORAGE_METADATA_FILE};
@@ -31,11 +32,10 @@ async fn list_buckets(project_name: &str, config: &Config) -> Result<()> {
     let project = config.get_project(project_name)?;
 
     let service_key = project
-        .service_key
-        .as_ref()
+        .service_key_value()
         .ok_or_else(|| anyhow::anyhow!("Project requires service_key for storage operations"))?;
 
-    let client = StorageClient::new(project.api_url(), service_key.clone());
+    let client = StorageClient::new(project.api_url(), service_key.to_string());
     let buckets = client.list_buckets().await?;
 
     println!("\n{} Buckets in {}", style("📦").bold(), project_name);
@@ -62,18 +62,17 @@ async fn sync_storage(
 ) -> Result<()> {
     let source = config.get_project(from)?;
     let target = config.get_project(to)?;
+    ensure_distinct_projects(source, target)?;
 
     let source_key = source
-        .service_key
-        .as_ref()
+        .service_key_value()
         .ok_or_else(|| anyhow::anyhow!("Source project requires service_key"))?;
     let target_key = target
-        .service_key
-        .as_ref()
+        .service_key_value()
         .ok_or_else(|| anyhow::anyhow!("Target project requires service_key"))?;
 
-    let source_client = StorageClient::new(source.api_url(), source_key.clone());
-    let target_client = StorageClient::new(target.api_url(), target_key.clone());
+    let source_client = StorageClient::new(source.api_url(), source_key.to_string());
+    let target_client = StorageClient::new(target.api_url(), target_key.to_string());
 
     println!(
         "\n{} Syncing storage: {} → {}",
@@ -115,11 +114,10 @@ async fn download_storage(
     let project = config.get_project(project_name)?;
 
     let service_key = project
-        .service_key
-        .as_ref()
+        .service_key_value()
         .ok_or_else(|| anyhow::anyhow!("Project requires service_key"))?;
 
-    let client = StorageClient::new(project.api_url(), service_key.clone());
+    let client = StorageClient::new(project.api_url(), service_key.to_string());
 
     println!(
         "\n{} Downloading storage from {} to {}",
@@ -174,15 +172,14 @@ async fn upload_storage(from: &Path, to: &str, bucket: &str, config: &Config) ->
     let project = config.get_project(to)?;
 
     let service_key = project
-        .service_key
-        .as_ref()
+        .service_key_value()
         .ok_or_else(|| anyhow::anyhow!("Project requires service_key"))?;
 
     if !from.is_dir() {
         bail!("Source path is not a directory: {}", from.display());
     }
 
-    let client = StorageClient::new(project.api_url(), service_key.clone());
+    let client = StorageClient::new(project.api_url(), service_key.to_string());
 
     println!(
         "\n{} Uploading {} to {}/{}",
@@ -223,4 +220,34 @@ async fn upload_storage(from: &Path, to: &str, bucket: &str, config: &Config) ->
 
     println!("\n{} Uploaded {} files", style("✓").green(), count);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProjectConfig;
+
+    fn project(project_ref: &str) -> ProjectConfig {
+        ProjectConfig {
+            project_ref: project_ref.to_string(),
+            db_password: "secret".to_string(),
+            service_key: None,
+            db_host: None,
+            db_port: None,
+            db_user: None,
+            api_url: None,
+            access_token: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_rejects_same_project_before_network_calls() {
+        let mut config = Config::default();
+        config.add_project("source".to_string(), project("same-ref"));
+        config.add_project("target".to_string(), project("SAME-REF"));
+        let error = sync_storage("source", "target", None, None, &config)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("different projects"));
+    }
 }

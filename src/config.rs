@@ -275,18 +275,37 @@ impl ProjectConfig {
             .to_string()
     }
 
-    /// Check whether the service key has a non-empty value.
-    pub fn has_service_key(&self) -> bool {
+    /// Return the trimmed service key when configured.
+    pub fn service_key_value(&self) -> Option<&str> {
         self.service_key
             .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Return the trimmed personal access token when configured.
+    pub fn access_token_value(&self) -> Option<&str> {
+        self.access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Check whether the service key has a non-empty value.
+    pub fn has_service_key(&self) -> bool {
+        self.service_key_value().is_some()
     }
 
     /// Check whether the access token has a non-empty value.
     pub fn has_access_token(&self) -> bool {
-        self.access_token
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
+        self.access_token_value().is_some()
+    }
+
+    /// Check whether both configurations point to the same Supabase project.
+    pub fn same_project_ref(&self, other: &Self) -> bool {
+        self.project_ref
+            .trim()
+            .eq_ignore_ascii_case(other.project_ref.trim())
     }
 
     /// Check if storage operations are available
@@ -484,11 +503,26 @@ mod tests {
         assert!(!p.has_access_token());
         assert!(!p.has_storage_access());
         assert!(!p.has_secrets_access());
+        assert_eq!(p.service_key_value(), None);
+        assert_eq!(p.access_token_value(), None);
 
-        p.service_key = Some("service-key".to_string());
-        p.access_token = Some("access-token".to_string());
+        p.service_key = Some("  service-key\n".to_string());
+        p.access_token = Some(" access-token ".to_string());
         assert!(p.has_storage_access());
         assert!(p.has_secrets_access());
+        assert_eq!(p.service_key_value(), Some("service-key"));
+        assert_eq!(p.access_token_value(), Some("access-token"));
+    }
+
+    #[test]
+    fn same_project_ref_ignores_case_and_whitespace() {
+        let mut p = project();
+        p.project_ref = "  abcdefghijklmnop ".to_string();
+        let mut q = project();
+        q.project_ref = "ABCDEFGHIJKLMNOP".to_string();
+        assert!(p.same_project_ref(&q));
+        q.project_ref = "different".to_string();
+        assert!(!p.same_project_ref(&q));
     }
 
     #[test]

@@ -38,6 +38,7 @@ The codebase follows a modular structure with clear separation of concerns:
 ```
 src/
 ├── main.rs         # Entry point, tracing setup, command dispatch
+├── backup_metadata.rs # Shared backup metadata schema for backup and restore
 ├── cli.rs          # Clap-based CLI definitions (Commands, Args structs)
 ├── config.rs       # TOML config loading (honors --config), defaults, DatabaseTarget
 ├── error.rs        # Custom error types using thiserror
@@ -58,6 +59,7 @@ src/
 │   └── transform.rs# SQL transformations
 ├── storage/        # Supabase Storage API client
 │   ├── client.rs   # HTTP client for storage operations
+│   ├── restore.rs  # Preflight storage validation and restore plan
 │   └── transfer.rs # Parallel file transfers with progress
 └── functions/      # Edge Functions via Supabase Management API
     ├── client.rs   # Backup/restore Deno edge functions
@@ -75,7 +77,8 @@ src/
 - **Vault secrets**: Direct SQL queries to `vault.decrypted_secrets` view
 - **Auth tokens**: `service_key` for project Storage API; `access_token` (personal access token) for Edge Functions and Secrets Management API
 - **Path safety**: Validate untrusted paths with `util::safe_relative_path` before joining to local directories
-- **Preflight safety**: `backup`, `migrate`, and `restore` validate required credentials, distinct migration projects, local backup components, and function metadata before prompts or target writes. `backup` and `restore` support `--dry-run`.
+- **Preflight safety**: `backup`, `migrate`, and `restore` validate required credentials, distinct migration projects, local backup components, storage files, and function metadata before prompts or target writes. `backup` and `restore` support `--dry-run`. Copy/sync commands reject the same project reference.
+- **Atomic local writes**: Config, metadata, and secret files are replaced atomically with owner-only permissions. Backups stage in a private directory and rename into place on success.
 
 ## Configuration
 

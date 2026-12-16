@@ -13,6 +13,7 @@ Understand and extend the supamigrate CLI following its established patterns for
 ```
 src/
 ├── main.rs         # Entry point, tracing setup, config loading, command dispatch
+├── backup_metadata.rs # Shared backup metadata schema for backup and restore
 ├── cli.rs          # Clap-based CLI definitions (Commands, Args structs)
 ├── config.rs       # TOML config loading, defaults, DatabaseTarget
 ├── error.rs        # Custom error types (thiserror)
@@ -33,6 +34,7 @@ src/
 │   └── transform.rs# SQL transformations
 ├── storage/        # Supabase Storage API client
 │   ├── client.rs   # URL-encoded HTTP client for storage operations
+│   ├── restore.rs  # Preflight storage validation and restore plan
 │   └── transfer.rs # Parallel transfers, recursive download, metadata sidecar
 └── functions/      # Edge Functions via Supabase Management API
     ├── client.rs   # Backup/restore Deno edge functions (access_token)
@@ -49,16 +51,17 @@ src/
 ### Error Handling
 - `thiserror` for domain errors in `src/error.rs`.
 - `anyhow` for application-level errors and context in commands.
-- Fail closed: nonzero psql exit with `ON_ERROR_STOP=1`, storage errors counted and reported as command failures, requested vault/function/storage backup and restore failures propagate.
-- Preflight: commands validate required credentials, distinct migration projects, local backup files, and function metadata before prompts or target writes. `backup`, `migrate`, and `restore` support `--dry-run` for plan validation.
+- Fail closed: nonzero psql exit with `ON_ERROR_STOP=1`, storage errors counted and reported as command failures, requested vault/function/storage backup and restore failures propagate. Backups stage in a private temporary directory and rename into place only after all requested components succeed.
+- Preflight: commands validate required credentials, distinct project references, local backup files, storage object paths, and function metadata before prompts or target writes. `backup`, `migrate`, and `restore` support `--dry-run` for plan validation. `storage sync`, `secrets copy`, and `vault copy` use `commands::ensure_distinct_projects`.
+- Backup metadata uses the shared `backup_metadata::BackupMetadata` schema for both writing and restore parsing; do not duplicate it. Backup directories are staged through a `BackupStaging` guard that removes the private temporary directory on error.
 
 ### Credentials and Path Safety
 - Database connections use `ProjectConfig::database_target()` and `DatabaseTarget::configure(&mut Command)`: password only via `PGPASSWORD`, host/user/port as separate args with `--no-password`. Never put passwords, connection URLs, or SQL containing secrets in argv or debug logs.
 - psql queries (vault, server version) send SQL through stdin with `-X`, `-q`, `-t`, `-A`, `-v ON_ERROR_STOP=1`.
 - `util::safe_relative_path` validates untrusted paths from storage objects, function tarballs, and backups before joining them to local directories.
 - `util::encode_path_segment` / `encode_object_path` encode Storage API paths, including literal `.`/`..` segments; Management API project/slug URL segments are encoded too.
-- Config and sensitive files use `util::write_private_file` / `create_private_file` (`0600` on Unix).
-- API clients use `access_token` for Supabase Management API (functions + secrets) and `service_key` for project Storage API.
+- Config and sensitive files use `util::write_private_file` / `create_private_file` (`0600` on Unix). `write_private_file` writes a temporary sibling and renames it into place atomically. Backup directories use `util::create_private_dir` (`0700` on Unix).
+- API clients use `access_token` for Supabase Management API (functions + secrets) and `service_key` for project Storage API. Read both through `ProjectConfig::access_token_value()` / `service_key_value()`, which trim whitespace and treat blank values as unset.
 
 ### Database Operations
 - `PgDump` streams dump output to a writer (`dump_to_writer`) or string; `--exclude-schema` is passed once per schema; `--clean --if-exists` is omitted for data-only dumps.

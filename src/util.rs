@@ -2,7 +2,10 @@ use crate::error::{Result, SupamigrateError};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Percent-encode one URL path segment (RFC 3986 unreserved bytes only).
 pub fn encode_path_segment(value: &str) -> String {
@@ -128,14 +131,41 @@ pub fn sanitize_file_component(value: &str) -> String {
     }
 }
 
-/// Create or truncate a file with owner-only permissions where supported.
-pub fn create_private_file(path: &Path) -> io::Result<File> {
+fn ensure_parent_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
+    Ok(())
+}
 
+/// Create a directory with owner-only permissions where supported.
+///
+/// Fails when the directory already exists.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+
+    builder.create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Create or truncate a file with owner-only permissions where supported.
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    ensure_parent_dir(path)?;
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -152,11 +182,70 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Write a potentially sensitive file with owner-only permissions.
+fn create_new_private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Write a potentially sensitive file atomically with owner-only permissions.
+///
+/// The data is written to a unique temporary file in the same directory and
+/// renamed into place only after the write succeeds.
 pub fn write_private_file(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    let mut file = create_private_file(path)?;
-    file.write_all(contents.as_ref())?;
-    file.flush()
+    ensure_parent_dir(path)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if path.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path has no file name",
+        ));
+    }
+
+    let mut temp_file = None;
+    for _ in 0..32 {
+        let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Keep the temporary name short so long destination names still fit
+        // within per-component file name limits.
+        let candidate = parent.join(format!(".supamigrate-{}-{nonce}.tmp", std::process::id()));
+        match create_new_private_file(&candidate) {
+            Ok(file) => {
+                temp_file = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((temp_path, mut file)) = temp_file else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a unique temporary file",
+        ));
+    };
+
+    if let Err(error) = file
+        .write_all(contents.as_ref())
+        .and_then(|()| file.flush())
+    {
+        drop(file);
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Read a secret without echoing it on an interactive terminal.
@@ -251,6 +340,47 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn write_private_file_replaces_existing_file_without_leftover_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_private_file(&path, "first").unwrap();
+        write_private_file(&path, "second").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_supports_long_destination_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a".repeat(240));
+        write_private_file(&path, "value").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "value");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn private_directory_is_owner_only_on_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private");
+        create_private_dir(&path).unwrap();
+        assert!(path.is_dir());
+        assert!(create_private_dir(&path).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
         }
     }
 }

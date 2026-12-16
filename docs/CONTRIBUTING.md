@@ -64,10 +64,11 @@ cargo test --all-features
 ```
 
 Unit tests cover config defaults and path handling, CLI argument validation,
-preflight and dry-run validation, SQL transformation, command construction
-(password isolation and `ON_ERROR_STOP`), tar/path safety, and local recursive
-restore helpers. Tests that need live Supabase projects are not included;
-validate end-to-end changes against disposable projects before releasing.
+preflight and dry-run validation, storage restore planning, backup staging,
+atomic private writes, SQL transformation, command construction (password
+isolation and `ON_ERROR_STOP`), tar/path safety, and local recursive restore
+helpers. Tests that need live Supabase projects are not included; validate
+end-to-end changes against disposable projects before releasing.
 
 ## Releasing
 

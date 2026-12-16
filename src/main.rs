@@ -10,6 +10,7 @@ use anyhow::Result;
 use clap::Parser;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+mod backup_metadata;
 mod cli;
 mod commands;
 mod config;

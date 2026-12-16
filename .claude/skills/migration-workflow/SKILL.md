@@ -87,9 +87,15 @@ supamigrate backup --project production --output ./backups/ --no-compress
 ```
 
 Compression defaults to `[defaults] compress_backups`; use `--compress` or
-`--no-compress` to override. Vault secrets require `--include-vault` and are
-written with owner-only permissions (`0600`) on Unix. Failure to read a
-requested vault or storage component fails the backup.
+`--no-compress` to override. Vault secrets require `--include-vault`, the Vault
+extension must be enabled, and they are written with owner-only permissions
+(`0600`) on Unix. Failure to read a requested vault or storage component fails
+the backup. Components are written into a private temporary directory; the
+directory is renamed to its final name only after all requested components and
+metadata succeed. When the command returns an error, the temporary directory is
+removed; a killed process can leave a hidden temporary directory behind.
+`backup --dry-run` validates local configuration and credentials without
+connecting to the database.
 
 ## Workflow 3: Restore
 
@@ -115,8 +121,9 @@ Restore prompts for secret values if `--include-secrets` is used without
 `--secrets-file`. Storage buckets keep their recorded visibility and object
 content types; nested object paths are restored recursively. Backup, migrate,
 and restore validate required credentials and local backup files before they
-prompt or change target data. Use `--dry-run` on restore to validate the backup
-without connecting to the target database.
+prompt or change target data. Restore validates storage bucket names, object
+paths, and file readability before the database restore starts. Use `--dry-run`
+on restore to validate the backup without connecting to the target database.
 
 ## Workflow 4: Storage Sync
 
@@ -139,7 +146,8 @@ supamigrate storage upload --from ./storage-backup/food-images --to staging --bu
 
 Downloads write `.supamigrate-storage-metadata.json` next to the bucket
 directories so backup/restore can preserve visibility and content types.
-Upload skips that metadata file.
+Upload skips that metadata file. Storage sync rejects source and target that
+resolve to the same project reference.
 
 ## Workflow 5: Vault Secrets
 
@@ -180,6 +188,7 @@ supamigrate secrets copy --from production --to staging
 3. **Check target project** - Verify you're targeting the correct project (staging, not production!)
 4. **Vault secrets are sensitive** - Exported vault files contain decrypted secrets
 5. **Storage sync is additive** - Does not delete files on target that don't exist on source
+6. **Copy and sync targets are distinct** - `storage sync`, `secrets copy`, and `vault copy` reject the same project reference
 </essential_principles>
 
 <success_criteria>

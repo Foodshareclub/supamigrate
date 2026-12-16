@@ -36,17 +36,22 @@ pub fn run(args: ConfigArgs, config_path: Option<&Path>) -> Result<()> {
                     password
                 }
             };
+            let clean_optional = |value: Option<String>| {
+                value
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+            };
             add_project(
                 &alias,
                 ProjectConfig {
-                    project_ref,
+                    project_ref: project_ref.trim().to_string(),
                     db_password,
-                    service_key,
-                    db_host,
+                    service_key: clean_optional(service_key),
+                    db_host: clean_optional(db_host),
                     db_port,
-                    db_user,
-                    api_url,
-                    access_token,
+                    db_user: clean_optional(db_user),
+                    api_url: clean_optional(api_url),
+                    access_token: clean_optional(access_token),
                 },
                 config_path,
             )
@@ -167,7 +172,7 @@ fn show_config(config_path: Option<&Path>) -> Result<()> {
         println!("    db_password: ****");
         println!(
             "    service_key: {}",
-            if project.service_key.is_some() {
+            if project.has_service_key() {
                 "****"
             } else {
                 "(not set)"
@@ -175,7 +180,7 @@ fn show_config(config_path: Option<&Path>) -> Result<()> {
         );
         println!(
             "    access_token: {}",
-            if project.access_token.is_some() {
+            if project.has_access_token() {
                 "****"
             } else {
                 "(not set)"

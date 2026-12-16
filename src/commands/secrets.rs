@@ -1,4 +1,5 @@
 use crate::cli::{SecretsArgs, SecretsCommands};
+use crate::commands::ensure_distinct_projects;
 use crate::config::{Config, ProjectConfig};
 use crate::functions::secrets::{
     generate_env_template, parse_env_file, Secret, SecretsBackup, SecretsClient,
@@ -23,12 +24,11 @@ pub async fn run(args: SecretsArgs, config: &Config) -> Result<()> {
 async fn list_secrets(project_name: &str, config: &Config) -> Result<()> {
     let project = config.get_project(project_name)?;
 
-    let access_token = project
-        .access_token
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Project requires access_token for secrets operations. Get one at: https://supabase.com/dashboard/account/tokens"))?;
+    let access_token = project.access_token_value().ok_or_else(|| {
+        anyhow::anyhow!("Project requires access_token for secrets operations. Get one at: https://supabase.com/dashboard/account/tokens")
+    })?;
 
-    let client = SecretsClient::new(project.project_ref.clone(), access_token.clone());
+    let client = SecretsClient::new(project.project_ref.clone(), access_token.to_string());
     let secrets = client.list_secrets().await?;
 
     println!(
@@ -59,11 +59,10 @@ async fn export_secrets(project_name: &str, output: &Path, config: &Config) -> R
     let project = config.get_project(project_name)?;
 
     let access_token = project
-        .access_token
-        .as_ref()
+        .access_token_value()
         .ok_or_else(|| anyhow::anyhow!("Project requires access_token for secrets operations"))?;
 
-    let client = SecretsClient::new(project.project_ref.clone(), access_token.clone());
+    let client = SecretsClient::new(project.project_ref.clone(), access_token.to_string());
     let secrets = client.list_secrets().await?;
 
     let template = generate_env_template(&secrets);
@@ -88,8 +87,7 @@ async fn import_secrets(project_name: &str, file: &Path, config: &Config) -> Res
     let project = config.get_project(project_name)?;
 
     let access_token = project
-        .access_token
-        .as_ref()
+        .access_token_value()
         .ok_or_else(|| anyhow::anyhow!("Project requires access_token for secrets operations"))?;
 
     let content = std::fs::read_to_string(file)?;
@@ -136,7 +134,7 @@ async fn import_secrets(project_name: &str, file: &Path, config: &Config) -> Res
         return Ok(());
     }
 
-    let client = SecretsClient::new(project.project_ref.clone(), access_token.clone());
+    let client = SecretsClient::new(project.project_ref.clone(), access_token.to_string());
 
     let secrets_to_create: Vec<Secret> = secrets_with_values
         .into_iter()
@@ -160,17 +158,16 @@ async fn import_secrets(project_name: &str, file: &Path, config: &Config) -> Res
 async fn copy_secrets(from_name: &str, to_name: &str, config: &Config) -> Result<()> {
     let source = config.get_project(from_name)?;
     let target = config.get_project(to_name)?;
+    ensure_distinct_projects(source, target)?;
 
     let source_token = source
-        .access_token
-        .as_ref()
+        .access_token_value()
         .ok_or_else(|| anyhow::anyhow!("Source project requires access_token"))?;
     let target_token = target
-        .access_token
-        .as_ref()
+        .access_token_value()
         .ok_or_else(|| anyhow::anyhow!("Target project requires access_token"))?;
 
-    let source_client = SecretsClient::new(source.project_ref.clone(), source_token.clone());
+    let source_client = SecretsClient::new(source.project_ref.clone(), source_token.to_string());
     let secrets = source_client.list_secrets().await?;
 
     if secrets.is_empty() {
@@ -215,7 +212,7 @@ async fn copy_secrets(from_name: &str, to_name: &str, config: &Config) -> Result
         return Ok(());
     }
 
-    let target_client = SecretsClient::new(target.project_ref.clone(), target_token.clone());
+    let target_client = SecretsClient::new(target.project_ref.clone(), target_token.to_string());
     target_client.create_secrets(&secrets_to_create).await?;
 
     println!(
@@ -230,11 +227,11 @@ async fn copy_secrets(from_name: &str, to_name: &str, config: &Config) -> Result
 
 /// Backup secrets from a project (called by backup command)
 pub async fn backup_secrets(project: &ProjectConfig) -> Result<Option<SecretsBackup>> {
-    let Some(access_token) = project.access_token.as_ref() else {
+    let Some(access_token) = project.access_token_value() else {
         return Ok(None);
     };
 
-    let client = SecretsClient::new(project.project_ref.clone(), access_token.clone());
+    let client = SecretsClient::new(project.project_ref.clone(), access_token.to_string());
     let backup = client.backup().await?;
 
     Ok(Some(backup))
@@ -260,8 +257,7 @@ pub async fn restore_secrets(
     file_secrets: Option<&[Secret]>,
 ) -> Result<usize> {
     let access_token = target
-        .access_token
-        .as_ref()
+        .access_token_value()
         .ok_or_else(|| anyhow::anyhow!("Project requires access_token for secrets operations"))?;
 
     if backup.secrets.is_empty() {
@@ -302,7 +298,7 @@ pub async fn restore_secrets(
         return Ok(0);
     }
 
-    let client = SecretsClient::new(target.project_ref.clone(), access_token.clone());
+    let client = SecretsClient::new(target.project_ref.clone(), access_token.to_string());
     client.create_secrets(&secrets_to_create).await?;
 
     Ok(secrets_to_create.len())
@@ -347,5 +343,27 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].name, "API_KEY");
         assert_eq!(selected[0].value, "secret");
+    }
+
+    fn project(project_ref: &str) -> ProjectConfig {
+        ProjectConfig {
+            project_ref: project_ref.to_string(),
+            db_password: "secret".to_string(),
+            service_key: None,
+            db_host: None,
+            db_port: None,
+            db_user: None,
+            api_url: None,
+            access_token: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_rejects_same_project_before_network_calls() {
+        let mut config = Config::default();
+        config.add_project("source".to_string(), project("same-ref"));
+        config.add_project("target".to_string(), project(" SAME-REF "));
+        let error = copy_secrets("source", "target", &config).await.unwrap_err();
+        assert!(error.to_string().contains("different projects"));
     }
 }

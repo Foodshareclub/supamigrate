@@ -1,3 +1,4 @@
+use crate::backup_metadata::BackupMetadata;
 use crate::cli::BackupArgs;
 use crate::commands::secrets::backup_secrets;
 use crate::commands::vault::backup_vault;
@@ -6,13 +7,15 @@ use crate::db::{PgDump, VaultClient};
 use crate::functions::FunctionsClient;
 use crate::storage::{StorageClient, StorageTransfer};
 use crate::util::{
-    create_private_file, safe_relative_path, sanitize_file_component, write_private_file,
+    create_private_dir, create_private_file, safe_relative_path, sanitize_file_component,
+    write_private_file,
 };
 use anyhow::{bail, Result};
 use chrono::Utc;
 use console::style;
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use tracing::info;
 
 pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
@@ -30,13 +33,12 @@ pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
     validate_backup_plan(project, include_functions, args.include_storage)?;
 
     // Plan the output directory path without creating it yet.
-    let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
+    let timestamp = Utc::now().format("%Y%m%d_%H%M%S").to_string();
     let safe_project = sanitize_file_component(&args.project);
-    let backup_dir = args.output.join(format!("{}_{}", safe_project, timestamp));
-
+    let final_backup_dir = args.output.join(format!("{safe_project}_{timestamp}"));
     println!("\n{} Backup Plan", style("📋").bold());
     println!("  Project: {} ({})", args.project, project.project_ref);
-    println!("  Output: {}", backup_dir.display());
+    println!("  Output: {}", final_backup_dir.display());
     println!("  Schema only: {}", args.schema_only);
     println!("  Include storage: {}", args.include_storage);
     println!("  Include functions: {}", include_functions);
@@ -45,7 +47,7 @@ pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
 
     if args.dry_run {
         println!(
-            "\n{} Dry run - configuration validated; no files will be written",
+            "\n{} Dry run - local configuration validated; no files will be written",
             style("ℹ️").cyan()
         );
         return Ok(());
@@ -54,15 +56,51 @@ pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
     // Check runtime dependencies before creating output directories.
     if args.include_vault {
         let vault = VaultClient::new(project.database_target());
-        vault.is_vault_enabled()?;
+        validate_vault_enabled(vault.is_vault_enabled()?, &args.project)?;
     }
     let dump = PgDump::new(project.database_target())
         .exclude_schemas(config.defaults.excluded_schemas.clone())
         .schema_only(args.schema_only);
     dump.check_available()?;
 
-    fs::create_dir_all(&backup_dir)?;
+    if final_backup_dir.exists() {
+        bail!(
+            "Backup directory already exists: {}",
+            final_backup_dir.display()
+        );
+    }
 
+    // Write the complete backup into a private staging directory and move it
+    // into place only after every requested component succeeds. The guard
+    // removes the staging directory on every error return or panic.
+    let staging = BackupStaging::create(&args.output, &safe_project, &timestamp)?;
+    write_backup(
+        &args,
+        config,
+        project,
+        &dump,
+        staging.path(),
+        compress,
+        include_functions,
+    )
+    .await?;
+    staging.finalize(&final_backup_dir)?;
+
+    println!("\n{} Backup completed successfully!", style("🎉").bold());
+    println!("  Location: {}", final_backup_dir.display());
+
+    Ok(())
+}
+
+async fn write_backup(
+    args: &BackupArgs,
+    config: &Config,
+    project: &ProjectConfig,
+    dump: &PgDump,
+    backup_dir: &Path,
+    compress: bool,
+    include_functions: bool,
+) -> Result<()> {
     // Database backup
     println!("\n{} Backing up database...", style("🗄️").bold());
 
@@ -90,14 +128,14 @@ pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
     if include_functions {
         println!("\n{} Backing up edge functions...", style("⚡").bold());
 
-        let access_token = project.access_token.as_ref().ok_or_else(|| {
+        let access_token = project.access_token_value().ok_or_else(|| {
             anyhow::anyhow!(
                 "Project requires access_token for edge functions backup. Add access_token to config or pass --no-functions."
             )
         })?;
 
         let functions_client =
-            FunctionsClient::new(project.project_ref.clone(), access_token.clone());
+            FunctionsClient::new(project.project_ref.clone(), access_token.to_string());
 
         let functions = functions_client.backup_all().await?;
         let functions_dir = backup_dir.join("functions");
@@ -211,10 +249,7 @@ pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
                 );
             }
             None => {
-                println!(
-                    "{} No vault secrets found or vault not enabled",
-                    style("ℹ").blue()
-                );
+                println!("{} No vault secrets found", style("ℹ").blue());
             }
         }
     }
@@ -224,11 +259,10 @@ pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
         println!("\n{} Backing up storage...", style("📦").bold());
 
         let service_key = project
-            .service_key
-            .as_ref()
+            .service_key_value()
             .ok_or_else(|| anyhow::anyhow!("Project requires service_key for storage backup"))?;
 
-        let storage = StorageClient::new(project.api_url(), service_key.clone());
+        let storage = StorageClient::new(project.api_url(), service_key.to_string());
         let storage_dir = backup_dir.join("storage");
         fs::create_dir_all(&storage_dir)?;
 
@@ -261,11 +295,85 @@ pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
     };
 
     let metadata_file = backup_dir.join("metadata.json");
-    fs::write(&metadata_file, serde_json::to_string_pretty(&metadata)?)?;
+    write_private_file(&metadata_file, serde_json::to_string_pretty(&metadata)?)?;
 
-    println!("\n{} Backup completed successfully!", style("🎉").bold());
-    println!("  Location: {}", backup_dir.display());
+    Ok(())
+}
 
+fn create_backup_staging_dir(
+    output: &Path,
+    safe_project: &str,
+    timestamp: &str,
+) -> Result<PathBuf> {
+    fs::create_dir_all(output)?;
+    for attempt in 0..32 {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let path = output.join(format!(
+            ".{safe_project}_{timestamp}.tmp-{}-{nonce}-{attempt}",
+            std::process::id()
+        ));
+        match create_private_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    bail!(
+        "Failed to create a temporary backup directory in {}",
+        output.display()
+    )
+}
+
+struct BackupStaging {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl BackupStaging {
+    fn create(output: &Path, safe_project: &str, timestamp: &str) -> Result<Self> {
+        let path = create_backup_staging_dir(output, safe_project, timestamp)?;
+        Ok(Self { path, keep: false })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn finalize(mut self, final_backup_dir: &Path) -> Result<()> {
+        if final_backup_dir.exists() {
+            bail!(
+                "Backup directory already exists: {}",
+                final_backup_dir.display()
+            );
+        }
+        fs::rename(&self.path, final_backup_dir).map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to finalize backup directory '{}': {error}",
+                final_backup_dir.display()
+            )
+        })?;
+        self.keep = true;
+        Ok(())
+    }
+}
+
+impl Drop for BackupStaging {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn validate_vault_enabled(enabled: bool, project_name: &str) -> Result<()> {
+    if !enabled {
+        bail!(
+            "Vault extension is not enabled in project '{}'. Enable it with: CREATE EXTENSION IF NOT EXISTS supabase_vault",
+            project_name
+        );
+    }
     Ok(())
 }
 
@@ -283,20 +391,6 @@ fn validate_backup_plan(
         bail!("Project requires service_key for storage backup");
     }
     Ok(())
-}
-
-#[derive(serde::Serialize)]
-struct BackupMetadata {
-    project_ref: String,
-    timestamp: String,
-    schema_only: bool,
-    include_storage: bool,
-    include_functions: bool,
-    include_secrets: bool,
-    secrets_count: usize,
-    include_vault: bool,
-    vault_count: usize,
-    compressed: bool,
 }
 
 #[cfg(test)]
@@ -377,5 +471,67 @@ mod tests {
         backup_args.dry_run = true;
         run(backup_args, &config).await.unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn staging_guard_cleans_up_and_finalize_moves_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = BackupStaging::create(dir.path(), "prod", "20260101_000000").unwrap();
+        let staging_path = staging.path().to_path_buf();
+        fs::write(staging.path().join("metadata.json"), "{}").unwrap();
+        let final_dir = dir.path().join("prod_20260101_000000");
+        staging.finalize(&final_dir).unwrap();
+        assert!(final_dir.join("metadata.json").is_file());
+        assert!(!staging_path.exists());
+
+        let failed = BackupStaging::create(dir.path(), "prod", "20260101_000000").unwrap();
+        let failed_path = failed.path().to_path_buf();
+        fs::write(failed.path().join("metadata.json"), "new").unwrap();
+        assert!(failed.finalize(&final_dir).is_err());
+        assert!(!failed_path.exists());
+        assert_eq!(
+            fs::read_to_string(final_dir.join("metadata.json")).unwrap(),
+            "{}"
+        );
+
+        let dropped = BackupStaging::create(dir.path(), "prod", "20260101_000000").unwrap();
+        let dropped_path = dropped.path().to_path_buf();
+        fs::write(dropped.path().join("partial"), "data").unwrap();
+        drop(dropped);
+        assert!(!dropped_path.exists());
+    }
+
+    #[test]
+    fn staging_directories_are_unique_and_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = BackupStaging::create(dir.path(), "prod", "20260101_000000").unwrap();
+        let second = BackupStaging::create(dir.path(), "prod", "20260101_000000").unwrap();
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        assert_ne!(first_path, second_path);
+        assert!(first.path().is_dir());
+        assert!(first
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".prod_20260101_000000.tmp-"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(first.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        drop(first);
+        drop(second);
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
+    }
+
+    #[test]
+    fn vault_requirement_is_enforced_when_enabled_or_disabled() {
+        assert!(validate_vault_enabled(true, "prod").is_ok());
+        let error = validate_vault_enabled(false, "prod").unwrap_err();
+        assert!(error.to_string().contains("Vault extension is not enabled"));
     }
 }
