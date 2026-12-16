@@ -1,11 +1,34 @@
-use crate::error::Result;
+use crate::error::{Result, SupamigrateError};
 use crate::storage::client::{Bucket, StorageClient, StorageObject};
+use crate::util::safe_relative_path;
 use futures::stream::{self, StreamExt};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::fs;
 use tracing::info;
+
+pub const STORAGE_METADATA_FILE: &str = ".supamigrate-storage-metadata.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageBackupMetadata {
+    pub buckets: Vec<BucketMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BucketMetadata {
+    pub name: String,
+    pub public: bool,
+    #[serde(default)]
+    pub objects: Vec<ObjectMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectMetadata {
+    pub name: String,
+    pub content_type: String,
+}
 
 pub struct StorageTransfer {
     pub source: StorageClient,
@@ -28,27 +51,27 @@ impl StorageTransfer {
     }
 
     pub fn parallel(mut self, count: usize) -> Self {
-        self.parallel = count;
+        self.parallel = count.max(1);
         self
     }
 
     /// Sync all buckets from source to target
     pub async fn sync_all(&self) -> Result<SyncStats> {
-        let target = self
-            .target
-            .as_ref()
-            .expect("Target client required for sync");
+        let target = self.target.as_ref().ok_or_else(|| {
+            SupamigrateError::Storage("Target client required for sync".to_string())
+        })?;
 
         let buckets = self.source.list_buckets().await?;
         info!("Found {} buckets to sync", buckets.len());
 
         let mut stats = SyncStats::default();
 
-        for bucket in buckets {
-            let bucket_stats = self.sync_bucket(&bucket.name, target).await?;
+        for bucket in &buckets {
+            let bucket_stats = self.sync_bucket_info(bucket, target).await?;
             stats.buckets += 1;
             stats.objects += bucket_stats.objects;
             stats.bytes += bucket_stats.bytes;
+            stats.errors += bucket_stats.errors;
         }
 
         Ok(stats)
@@ -60,22 +83,23 @@ impl StorageTransfer {
         bucket_name: &str,
         target: &StorageClient,
     ) -> Result<SyncStats> {
-        info!("Syncing bucket: {}", bucket_name);
-
         // Get bucket info and create on target
         let buckets = self.source.list_buckets().await?;
         let bucket = buckets
             .iter()
-            .find(|b| b.name == bucket_name)
-            .ok_or_else(|| {
-                crate::error::SupamigrateError::BucketNotFound(bucket_name.to_string())
-            })?;
+            .find(|bucket| bucket.name == bucket_name)
+            .ok_or_else(|| SupamigrateError::BucketNotFound(bucket_name.to_string()))?;
 
-        target.create_bucket(&bucket.name, bucket.public).await?;
+        self.sync_bucket_info(bucket, target).await
+    }
+
+    async fn sync_bucket_info(&self, bucket: &Bucket, target: &StorageClient) -> Result<SyncStats> {
+        info!("Syncing bucket: {}", bucket.name);
+        target.ensure_bucket(&bucket.name, bucket.public).await?;
 
         // List and transfer objects
-        let objects = self.source.list_objects(bucket_name, None).await?;
-        self.transfer_objects(bucket_name, &objects, target).await
+        let objects = self.source.list_objects(&bucket.name, None).await?;
+        self.transfer_objects(&bucket.name, &objects, target).await
     }
 
     /// Transfer objects with progress
@@ -98,6 +122,7 @@ impl StorageTransfer {
         let source = Arc::new(self.source.clone());
         let target = Arc::new(target.clone());
         let bucket = bucket.to_string();
+        let parallel = self.parallel;
 
         let mut stats = SyncStats::default();
 
@@ -117,7 +142,7 @@ impl StorageTransfer {
                     Ok(size)
                 }
             })
-            .buffer_unordered(self.parallel)
+            .buffer_unordered(parallel)
             .collect()
             .await;
 
@@ -145,20 +170,65 @@ impl StorageTransfer {
         info!("Downloading {} buckets", buckets.len());
 
         let mut stats = SyncStats::default();
+        let mut metadata = StorageBackupMetadata::default();
 
         for bucket in buckets {
-            let bucket_stats = self.download_bucket(&bucket, output_dir).await?;
+            let (mut bucket_stats, bucket_metadata) = self
+                .download_bucket_with_metadata(&bucket, output_dir)
+                .await?;
+            bucket_stats.buckets = 1;
             stats.buckets += 1;
             stats.objects += bucket_stats.objects;
             stats.bytes += bucket_stats.bytes;
+            stats.errors += bucket_stats.errors;
+            metadata.buckets.push(bucket_metadata);
         }
 
+        self.write_download_metadata(output_dir, &metadata).await?;
         Ok(stats)
     }
 
     /// Download a bucket to local directory
     pub async fn download_bucket(&self, bucket: &Bucket, output_dir: &Path) -> Result<SyncStats> {
-        let bucket_dir = output_dir.join(&bucket.name);
+        let (mut stats, bucket_metadata) = self
+            .download_bucket_with_metadata(bucket, output_dir)
+            .await?;
+        stats.buckets = 1;
+        let metadata = StorageBackupMetadata {
+            buckets: vec![bucket_metadata],
+        };
+        self.write_download_metadata(output_dir, &metadata).await?;
+        Ok(stats)
+    }
+
+    async fn write_download_metadata(
+        &self,
+        output_dir: &Path,
+        metadata: &StorageBackupMetadata,
+    ) -> Result<()> {
+        fs::create_dir_all(output_dir).await?;
+        let path = output_dir.join(STORAGE_METADATA_FILE);
+        let json = serde_json::to_string_pretty(metadata)?;
+        fs::write(path, json).await?;
+        Ok(())
+    }
+
+    async fn download_bucket_with_metadata(
+        &self,
+        bucket: &Bucket,
+        output_dir: &Path,
+    ) -> Result<(SyncStats, BucketMetadata)> {
+        // Reject unsafe bucket names before creating local directories
+        let safe_bucket = safe_relative_path(&bucket.name).map_err(|error| {
+            SupamigrateError::Storage(format!("Unsafe bucket name '{}': {error}", bucket.name))
+        })?;
+        if safe_bucket.components().count() != 1 {
+            return Err(SupamigrateError::Storage(format!(
+                "Unsafe bucket name '{}': bucket names must not contain path separators",
+                bucket.name
+            )));
+        }
+        let bucket_dir = output_dir.join(&safe_bucket);
         fs::create_dir_all(&bucket_dir).await?;
 
         let objects = self.source.list_objects(&bucket.name, None).await?;
@@ -176,10 +246,9 @@ impl StorageTransfer {
 
         let source = Arc::new(self.source.clone());
         let bucket_name = bucket.name.clone();
+        let parallel = self.parallel;
 
-        let mut stats = SyncStats::default();
-
-        let results: Vec<Result<usize>> = stream::iter(objects.iter())
+        let results: Vec<Result<(String, usize, String)>> = stream::iter(objects.iter())
             .map(|obj| {
                 let source = Arc::clone(&source);
                 let bucket_name = bucket_name.clone();
@@ -188,30 +257,37 @@ impl StorageTransfer {
                 let pb = pb.clone();
 
                 async move {
-                    let (data, _content_type) = source.download(&bucket_name, &name).await?;
+                    let safe_path = safe_relative_path(&name).map_err(|error| {
+                        SupamigrateError::Storage(format!("Unsafe object path '{name}': {error}"))
+                    })?;
+                    let (data, content_type) = source.download(&bucket_name, &name).await?;
                     let size = data.len();
 
-                    let file_path = bucket_dir.join(&name);
+                    let file_path = bucket_dir.join(&safe_path);
                     if let Some(parent) = file_path.parent() {
                         fs::create_dir_all(parent).await?;
                     }
                     fs::write(&file_path, &data).await?;
 
                     pb.inc(1);
-                    Ok(size)
+                    Ok((name, size, content_type))
                 }
             })
-            .buffer_unordered(self.parallel)
+            .buffer_unordered(parallel)
             .collect()
             .await;
 
         pb.finish_with_message("Done");
 
+        let mut stats = SyncStats::default();
+        let mut object_metadata = Vec::new();
+
         for result in results {
             match result {
-                Ok(size) => {
+                Ok((name, size, content_type)) => {
                     stats.objects += 1;
                     stats.bytes += size;
+                    object_metadata.push(ObjectMetadata { name, content_type });
                 }
                 Err(e) => {
                     stats.errors += 1;
@@ -220,7 +296,14 @@ impl StorageTransfer {
             }
         }
 
-        Ok(stats)
+        object_metadata.sort_by(|a, b| a.name.cmp(&b.name));
+        let metadata = BucketMetadata {
+            name: bucket.name.clone(),
+            public: bucket.public,
+            objects: object_metadata,
+        };
+
+        Ok((stats, metadata))
     }
 }
 
@@ -261,5 +344,23 @@ fn human_bytes(bytes: usize) -> String {
         format!("{:.2} KB", bytes as f64 / KB as f64)
     } else {
         format!("{} B", bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_is_clamped_to_at_least_one() {
+        let client = StorageClient::new("https://example.com".to_string(), "key".to_string());
+        let transfer = StorageTransfer::new(client).parallel(0);
+        assert_eq!(transfer.parallel, 1);
+    }
+
+    #[test]
+    fn human_bytes_formats_units() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(2048), "2.00 KB");
     }
 }

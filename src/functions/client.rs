@@ -1,15 +1,20 @@
 use crate::error::{Result, SupamigrateError};
+use crate::util::{
+    build_http_client, encode_path_segment, path_to_slash_string, safe_relative_path,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 const SUPABASE_API_URL: &str = "https://api.supabase.com";
+const MAX_FUNCTION_FILES: usize = 1000;
+const MAX_FUNCTION_SOURCE_BYTES: u64 = 50 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FunctionsClient {
     client: Client,
     project_ref: String,
-    service_key: String,
+    access_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,25 +65,46 @@ pub struct FunctionFile {
     pub content: String,
 }
 
+fn validate_slug(slug: &str) -> Result<()> {
+    if slug.is_empty()
+        || slug.len() > 128
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(SupamigrateError::Functions(format!(
+            "Invalid function slug: '{slug}'"
+        )));
+    }
+    Ok(())
+}
+
 impl FunctionsClient {
-    pub fn new(project_ref: String, service_key: String) -> Self {
+    /// `access_token` is the Supabase personal access token required by the Management API.
+    pub fn new(project_ref: String, access_token: String) -> Self {
         Self {
-            client: Client::new(),
+            client: build_http_client(),
             project_ref,
-            service_key,
+            access_token,
         }
     }
 
     fn auth_header(&self) -> String {
-        format!("Bearer {}", self.service_key)
+        format!("Bearer {}", self.access_token)
+    }
+
+    fn project_url(&self, suffix: &str) -> String {
+        format!(
+            "{}/v1/projects/{}{}",
+            SUPABASE_API_URL,
+            encode_path_segment(&self.project_ref),
+            suffix
+        )
     }
 
     /// List all edge functions
     pub async fn list_functions(&self) -> Result<Vec<EdgeFunction>> {
-        let url = format!(
-            "{}/v1/projects/{}/functions",
-            SUPABASE_API_URL, self.project_ref
-        );
+        let url = self.project_url("/functions");
         debug!("Listing edge functions: {}", url);
 
         let response = self
@@ -104,10 +130,8 @@ impl FunctionsClient {
     /// Get function details including source code
     #[allow(dead_code)]
     pub async fn get_function(&self, slug: &str) -> Result<EdgeFunctionBody> {
-        let url = format!(
-            "{}/v1/projects/{}/functions/{}/body",
-            SUPABASE_API_URL, self.project_ref, slug
-        );
+        validate_slug(slug)?;
+        let url = self.project_url(&format!("/functions/{}/body", encode_path_segment(slug)));
         debug!("Getting function body: {}", url);
 
         let response = self
@@ -132,10 +156,8 @@ impl FunctionsClient {
 
     /// Download function source as a tarball and extract files
     pub async fn download_function_source(&self, slug: &str) -> Result<Vec<FunctionFile>> {
-        let url = format!(
-            "{}/v1/projects/{}/functions/{}/body",
-            SUPABASE_API_URL, self.project_ref, slug
-        );
+        validate_slug(slug)?;
+        let url = self.project_url(&format!("/functions/{}/body", encode_path_segment(slug)));
         debug!("Downloading function source: {}", url);
 
         let response = self
@@ -160,30 +182,44 @@ impl FunctionsClient {
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_string();
 
         if content_type.contains("application/json") {
             // Single file function returned as JSON
             let body: EdgeFunctionBody = response.json().await?;
             if let Some(source) = body.body {
+                let name = body
+                    .entrypoint_path
+                    .as_deref()
+                    .and_then(|path| safe_relative_path(path).ok())
+                    .map_or_else(
+                        || "index.ts".to_string(),
+                        |path| path_to_slash_string(&path),
+                    );
                 return Ok(vec![FunctionFile {
-                    name: body
-                        .entrypoint_path
-                        .unwrap_or_else(|| "index.ts".to_string()),
+                    name,
                     content: source,
                 }]);
             }
             return Ok(vec![]);
         }
 
-        // Tarball - extract files
+        // Tarball or plain text - extract files
         let bytes = response.bytes().await?;
-        let files = extract_tarball(&bytes)?;
-        Ok(files)
+        extract_tarball(&bytes)
     }
 
     /// Create or update an edge function
     pub async fn deploy_function(&self, backup: &FunctionBackup) -> Result<()> {
+        validate_slug(&backup.slug)?;
+        if backup.files.is_empty() {
+            return Err(SupamigrateError::Functions(format!(
+                "Function '{}' has no source files to deploy",
+                backup.slug
+            )));
+        }
+
         // First check if function exists
         let exists = self
             .list_functions()
@@ -192,15 +228,9 @@ impl FunctionsClient {
             .any(|f| f.slug == backup.slug);
 
         let url = if exists {
-            format!(
-                "{}/v1/projects/{}/functions/{}",
-                SUPABASE_API_URL, self.project_ref, backup.slug
-            )
+            self.project_url(&format!("/functions/{}", encode_path_segment(&backup.slug)))
         } else {
-            format!(
-                "{}/v1/projects/{}/functions",
-                SUPABASE_API_URL, self.project_ref
-            )
+            self.project_url("/functions")
         };
 
         debug!("Deploying function '{}' (exists: {})", backup.slug, exists);
@@ -218,9 +248,15 @@ impl FunctionsClient {
         });
         form = form.text("metadata", metadata.to_string());
 
-        // Add files
+        // Add files with validated relative names
         for file in &backup.files {
-            form = form.text(file.name.clone(), file.content.clone());
+            let safe_name = safe_relative_path(&file.name).map_err(|e| {
+                SupamigrateError::Functions(format!(
+                    "Invalid file name '{}' in function '{}': {e}",
+                    file.name, backup.slug
+                ))
+            })?;
+            form = form.text(path_to_slash_string(&safe_name), file.content.clone());
         }
 
         let request = if exists {
@@ -270,46 +306,181 @@ impl FunctionsClient {
     }
 }
 
-/// Extract files from a gzipped tarball
+/// Extract files from a gzipped tarball, rejecting unsafe paths and oversized sources.
 fn extract_tarball(data: &[u8]) -> Result<Vec<FunctionFile>> {
     use flate2::read::GzDecoder;
     use std::io::Read;
 
-    let mut files = Vec::new();
+    if data.starts_with(&[0x1f, 0x8b]) {
+        let decoder = GzDecoder::new(data);
+        let mut archive = tar::Archive::new(decoder);
+        let entries = archive.entries().map_err(|e| {
+            SupamigrateError::Functions(format!("Failed to read function tarball: {e}"))
+        })?;
 
-    // Try to decompress as gzip first
-    let decoder = GzDecoder::new(data);
-    let mut archive = tar::Archive::new(decoder);
+        let mut files = Vec::new();
+        let mut total_size = 0u64;
 
-    match archive.entries() {
-        Ok(entries) => {
-            for entry in entries {
-                let mut entry = entry?;
-                let path = entry.path()?.to_string_lossy().to_string();
-
-                // Skip directories
-                if entry.header().entry_type().is_dir() {
-                    continue;
-                }
-
-                let mut content = String::new();
-                entry.read_to_string(&mut content)?;
-
-                files.push(FunctionFile {
-                    name: path,
-                    content,
-                });
+        for entry in entries {
+            let mut entry = entry.map_err(|e| {
+                SupamigrateError::Functions(format!("Invalid function tarball entry: {e}"))
+            })?;
+            let entry_type = entry.header().entry_type();
+            if entry_type.is_dir() {
+                continue;
             }
-        }
-        Err(_) => {
-            // Not a tarball, try as plain text
-            let content = String::from_utf8_lossy(data).to_string();
+            if !entry_type.is_file() {
+                // Skip symlinks, hardlinks, devices and metadata headers.
+                continue;
+            }
+
+            total_size = total_size.saturating_add(entry.size());
+            if total_size > MAX_FUNCTION_SOURCE_BYTES {
+                return Err(SupamigrateError::Functions(
+                    "Function source exceeds the maximum supported size of 50 MiB".to_string(),
+                ));
+            }
+            if files.len() >= MAX_FUNCTION_FILES {
+                return Err(SupamigrateError::Functions(format!(
+                    "Function source exceeds the maximum of {MAX_FUNCTION_FILES} files"
+                )));
+            }
+
+            let raw_path = entry.path().map_err(|e| {
+                SupamigrateError::Functions(format!("Invalid function file path: {e}"))
+            })?;
+            let raw_path = raw_path.to_str().ok_or_else(|| {
+                SupamigrateError::Functions("Function source contains a non-UTF-8 path".to_string())
+            })?;
+            let safe_path = safe_relative_path(raw_path).map_err(|e| {
+                SupamigrateError::Functions(format!("Unsafe path in function tarball: {e}"))
+            })?;
+
+            let mut content = String::new();
+            entry.read_to_string(&mut content).map_err(|e| {
+                SupamigrateError::Functions(format!(
+                    "Failed to read function file '{}': {e}",
+                    safe_path.display()
+                ))
+            })?;
+
             files.push(FunctionFile {
-                name: "index.ts".to_string(),
+                name: path_to_slash_string(&safe_path),
                 content,
             });
         }
+
+        return Ok(files);
     }
 
-    Ok(files)
+    let content = std::str::from_utf8(data).map_err(|_| {
+        SupamigrateError::Functions(
+            "Function source is neither a gzip tarball nor valid UTF-8 text".to_string(),
+        )
+    })?;
+    Ok(vec![FunctionFile {
+        name: "index.ts".to_string(),
+        content: content.to_string(),
+    }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tar_gz(files: &[(&str, &str)]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            for (name, content) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, name, content.as_bytes())
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn extracts_valid_tarball_files() {
+        let archive = tar_gz(&[
+            ("index.ts", "export default {}"),
+            ("lib/helper.ts", "export {}"),
+        ]);
+        let files = extract_tarball(&archive).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| f.name == "index.ts"));
+        assert!(files.iter().any(|f| f.name == "lib/helper.ts"));
+    }
+
+    fn unsafe_tar_gz(bad_path: &str) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(3);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "safe.ts", &b"bad"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        // Patch the header path and recompute its checksum to build a malicious archive.
+        let name = bad_path.as_bytes();
+        tar[..100].fill(0);
+        tar[..name.len()].copy_from_slice(name);
+        tar[148..156].fill(b' ');
+        let checksum: u32 = tar[..512].iter().map(|byte| u32::from(*byte)).sum();
+        let checksum_field = format!("{checksum:06o}\0 ");
+        tar[148..156].copy_from_slice(checksum_field.as_bytes());
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&tar).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn rejects_path_traversal_in_tarball() {
+        let archive = unsafe_tar_gz("../evil.ts");
+        assert!(extract_tarball(&archive).is_err());
+    }
+
+    #[test]
+    fn rejects_absolute_paths_in_tarball() {
+        let archive = unsafe_tar_gz("/etc/passwd");
+        assert!(extract_tarball(&archive).is_err());
+    }
+
+    #[test]
+    fn falls_back_to_plain_text_for_non_gzip_source() {
+        let files = extract_tarball(b"export default () => new Response('ok')").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "index.ts");
+    }
+
+    #[test]
+    fn rejects_non_utf8_non_gzip_source() {
+        assert!(extract_tarball(&[0xff, 0xfe, 0xfd]).is_err());
+    }
+
+    #[test]
+    fn validates_function_slugs() {
+        assert!(validate_slug("notify-signup").is_ok());
+        assert!(validate_slug("../evil").is_err());
+        assert!(validate_slug("").is_err());
+    }
 }

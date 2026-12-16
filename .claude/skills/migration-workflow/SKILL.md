@@ -15,104 +15,159 @@ Execute common Supabase migration workflows safely using supamigrate CLI command
 # Verify dependencies
 supamigrate doctor
 
-# Initialize config
+# Initialize config (or use --config <path> / SUPAMIGRATE_CONFIG)
 supamigrate config init
 
-# Add projects
-supamigrate config add production --url "postgresql://..." --api-url "https://api.foodshare.club" --service-key "..."
-supamigrate config add staging --url "postgresql://..." --api-url "https://staging.foodshare.club" --service-key "..."
+# Add projects (password is prompted securely without echo;
+# alternatively set SUPAMIGRATE_DB_PASSWORD)
+supamigrate config add --alias production --project-ref <production-ref> \
+  --service-key "<service-role-key>" --access-token "<personal-access-token>"
+supamigrate config add --alias staging --project-ref <staging-ref> \
+  --service-key "<service-role-key>" --access-token "<personal-access-token>"
+
+# Optional custom API URL for self-hosted Supabase
+# --api-url "https://api.foodshare.club"
 ```
+
+`service_key` is required for storage operations. `access_token` is required
+for edge functions and edge function secrets. Database passwords never appear
+in command arguments when prompted.
 
 ## Workflow 1: Project-to-Project Migration
 
-Migrate schema, data, and storage between Supabase projects:
+Migrate database schema/data (and optionally storage/edge functions):
 
 ```bash
-# Full migration (schema + data + storage)
-supamigrate migrate --source production --target staging
+# Database migration (schema + data)
+supamigrate migrate --from production --to staging
 
-# Schema only
-supamigrate migrate --source production --target staging --schema-only
+# Include storage buckets and edge functions
+supamigrate migrate --from production --to staging --include-storage --include-functions
 
-# Specific tables
-supamigrate migrate --source production --target staging --tables "food_listings,profiles"
+# Schema only or data only
+supamigrate migrate --from production --to staging --schema-only
+supamigrate migrate --from production --to staging --data-only
 
-# Dry run (preview what will happen)
-supamigrate migrate --source production --target staging --dry-run
+# Exclude extra tables/schemas (extra schemas are added to configured defaults)
+supamigrate migrate --from production --to staging \
+  --exclude-tables "food_listings,profiles" --exclude-schemas "audit"
+
+# Dry run (preview plan without changes)
+supamigrate migrate --from production --to staging --dry-run
+
+# Skip confirmation prompt
+supamigrate migrate --from production --to staging --yes
 ```
+
+Supabase-managed schemas (`auth`, `storage`, `extensions`, `realtime`,
+`graphql`, etc.) are excluded by default. Do not copy the `auth` schema into an
+existing Supabase project; manage auth users with Supabase auth tooling.
 
 ## Workflow 2: Backup
 
 Create local backups of a Supabase project:
 
 ```bash
-# Full backup (database + storage + vault + functions)
+# Default backup: database + edge functions (requires access_token)
 supamigrate backup --project production --output ./backups/
 
-# Database only
-supamigrate backup --project production --output ./backups/ --database-only
+# Full backup (database + storage + edge functions + vault secrets)
+supamigrate backup --project production --output ./backups/ \
+  --include-storage --include-vault
 
-# Storage only
-supamigrate backup --project production --output ./backups/ --storage-only
+# Database-only backup (skip edge functions)
+supamigrate backup --project production --output ./backups/ --no-functions
 
-# Include vault secrets
-supamigrate backup --project production --output ./backups/ --include-vault
+# Schema-only backup, or disable compression explicitly
+supamigrate backup --project production --output ./backups/ --schema-only
+supamigrate backup --project production --output ./backups/ --no-compress
 ```
+
+Compression defaults to `[defaults] compress_backups`; use `--compress` or
+`--no-compress` to override. Vault secrets require `--include-vault` and are
+written with owner-only permissions (`0600`) on Unix. Failure to read a
+requested vault or storage component fails the backup.
 
 ## Workflow 3: Restore
 
-Restore from a local backup:
+Restore from a local backup directory:
 
 ```bash
-# Full restore
-supamigrate restore --project staging --input ./backups/production-20260210/
+# Restore database only
+supamigrate restore --from ./backups/production_20260210_120000/ --to staging
 
-# Database only
-supamigrate restore --project staging --input ./backups/production-20260210/ --database-only
+# Restore selected components
+supamigrate restore --from ./backups/production_20260210_120000/ --to staging \
+  --include-storage --include-functions --include-secrets \
+  --secrets-file ./secrets.env --include-vault
 
-# Preview (dry run)
-supamigrate restore --project staging --input ./backups/production-20260210/ --dry-run
+# Skip confirmation prompt
+supamigrate restore --from ./backups/production_20260210_120000/ --to staging --yes
 ```
 
-## Workflow 4: Storage Sync
+Restore prompts for secret values if `--include-secrets` is used without
+`--secrets-file`. Storage buckets keep their recorded visibility and object
+content types; nested object paths are restored recursively. Restore has no
+`--dry-run` flag, so review the printed plan and use `--yes` only when certain.
 
-Sync storage buckets between projects:
+## Workflow 4: Storage Sync
 
 ```bash
 # List buckets
 supamigrate storage list --project production
 
-# Sync specific bucket
-supamigrate storage sync --source production --target staging --bucket food-images
+# Sync all buckets or one bucket between projects
+supamigrate storage sync --from production --to staging
+supamigrate storage sync --from production --to staging --bucket food-images
+supamigrate storage sync --from production --to staging --bucket food-images --parallel 8
 
-# Download bucket locally
-supamigrate storage download --project production --bucket food-images --output ./storage/
+# Download storage locally
+supamigrate storage download --project production --output ./storage-backup/
+supamigrate storage download --project production --bucket food-images --output ./storage-backup/
 
-# Upload to project
-supamigrate storage upload --project staging --bucket food-images --input ./storage/
+# Upload a local directory recursively to a bucket
+supamigrate storage upload --from ./storage-backup/food-images --to staging --bucket food-images
 ```
+
+Downloads write `.supamigrate-storage-metadata.json` next to the bucket
+directories so backup/restore can preserve visibility and content types.
+Upload skips that metadata file.
 
 ## Workflow 5: Vault Secrets
 
-Manage Supabase Vault secrets:
-
 ```bash
-# List secrets (names only)
+# List vault secrets (names and descriptions only)
 supamigrate vault list --project production
 
-# Export secrets
+# Export vault secrets (with decrypted values)
 supamigrate vault export --project production --output ./secrets.json
 
-# Import secrets
-supamigrate vault import --project staging --input ./secrets.json
+# Import vault secrets
+supamigrate vault import --project staging --file ./secrets.json
 
-# Copy between projects
-supamigrate vault copy --source production --target staging
+# Copy between projects interactively
+supamigrate vault copy --from production --to staging
+```
+
+## Workflow 6: Edge Function Secrets
+
+```bash
+# List secret names
+supamigrate secrets list --project production
+
+# Export names as an env template
+supamigrate secrets export --project production --output ./secrets.env.template
+
+# Import values from a filled env file (prompts for confirmation)
+supamigrate secrets import --project staging --file ./secrets.env.template
+
+# Copy names and enter values securely (no echo)
+supamigrate secrets copy --from production --to staging
 ```
 
 ## Safety Rules
 
-1. **Always dry-run first** - Use `--dry-run` before any destructive operation
+1. **Always dry-run first** where supported (`migrate --dry-run` previews the plan; restore has no dry-run flag)
 2. **Backup before restore** - Always create a backup before restoring to a project
 3. **Check target project** - Verify you're targeting the correct project (staging, not production!)
 4. **Vault secrets are sensitive** - Exported vault files contain decrypted secrets
@@ -123,8 +178,8 @@ supamigrate vault copy --source production --target staging
 Migration workflow is correct when:
 - [ ] Config verified with `supamigrate doctor`
 - [ ] Source and target projects correctly identified
-- [ ] Dry run executed first
+- [ ] Dry run executed first for migrations
 - [ ] Backup created before destructive operations
 - [ ] Progress bars shown for long operations
-- [ ] Success/failure clearly reported
+- [ ] Success/failure clearly reported (failed storage objects and failed vault/restore steps fail the command)
 </success_criteria>

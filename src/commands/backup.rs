@@ -5,23 +5,33 @@ use crate::config::Config;
 use crate::db::PgDump;
 use crate::functions::FunctionsClient;
 use crate::storage::{StorageClient, StorageTransfer};
-use anyhow::Result;
+use crate::util::{
+    create_private_file, safe_relative_path, sanitize_file_component, write_private_file,
+};
+use anyhow::{bail, Result};
 use chrono::Utc;
 use console::style;
 use std::fs;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use tracing::info;
 
-pub async fn run(args: BackupArgs) -> Result<()> {
-    let config = Config::load(None)?;
+pub async fn run(args: BackupArgs, config: &Config) -> Result<()> {
     let project = config.get_project(&args.project)?;
+    let compress = if args.compress {
+        true
+    } else if args.no_compress {
+        false
+    } else {
+        config.defaults.compress_backups
+    };
 
     // Create output directory with timestamp
     let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
-    let backup_dir = args.output.join(format!("{}_{}", args.project, timestamp));
+    let safe_project = sanitize_file_component(&args.project);
+    let backup_dir = args.output.join(format!("{}_{}", safe_project, timestamp));
     fs::create_dir_all(&backup_dir)?;
 
-    let include_functions = !args.no_functions;
+    let include_functions = args.include_functions || !args.no_functions;
 
     println!("\n{} Backup Plan", style("📋").bold());
     println!("  Project: {} ({})", args.project, project.project_ref);
@@ -30,31 +40,30 @@ pub async fn run(args: BackupArgs) -> Result<()> {
     println!("  Include storage: {}", args.include_storage);
     println!("  Include functions: {}", include_functions);
     println!("  Include vault: {}", args.include_vault);
-    println!("  Compress: {}", args.compress);
+    println!("  Compress: {}", compress);
 
     // Database backup
     println!("\n{} Backing up database...", style("🗄️").bold());
 
-    let dump_file = if args.compress {
+    let dump_file = if compress {
         backup_dir.join("database.sql.gz")
     } else {
         backup_dir.join("database.sql")
     };
 
-    let dump = PgDump::new(project.db_url())
+    let dump = PgDump::new(project.database_target())
         .exclude_schemas(config.defaults.excluded_schemas.clone())
-        .schema_only(args.schema_only)
-        .dump_to_string()?;
+        .schema_only(args.schema_only);
 
-    if args.compress {
-        use std::io::BufWriter;
-        let file = fs::File::create(&dump_file)?;
+    if compress {
+        let file = create_private_file(&dump_file)?;
         let mut encoder =
             flate2::write::GzEncoder::new(BufWriter::new(file), flate2::Compression::default());
-        encoder.write_all(dump.as_bytes())?;
-        encoder.finish()?;
+        dump.dump_to_writer(&mut encoder)?;
+        let mut buffered = encoder.finish()?;
+        buffered.flush()?;
     } else {
-        fs::write(&dump_file, &dump)?;
+        dump.dump_to_file(&dump_file)?;
     }
 
     info!("Database backup saved to: {}", dump_file.display());
@@ -64,19 +73,27 @@ pub async fn run(args: BackupArgs) -> Result<()> {
     if include_functions {
         println!("\n{} Backing up edge functions...", style("⚡").bold());
 
-        let service_key = project.service_key.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("Project requires service_key for edge functions backup")
+        let access_token = project.access_token.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Project requires access_token for edge functions backup. Add access_token to config or pass --no-functions."
+            )
         })?;
 
         let functions_client =
-            FunctionsClient::new(project.project_ref.clone(), service_key.clone());
+            FunctionsClient::new(project.project_ref.clone(), access_token.clone());
 
         let functions = functions_client.backup_all().await?;
         let functions_dir = backup_dir.join("functions");
         fs::create_dir_all(&functions_dir)?;
 
         for func in &functions {
-            let func_dir = functions_dir.join(&func.slug);
+            let safe_slug = safe_relative_path(&func.slug).map_err(|error| {
+                anyhow::anyhow!("Unsafe function slug '{}': {error}", func.slug)
+            })?;
+            if safe_slug.components().count() != 1 {
+                bail!("Unsafe function slug '{}'", func.slug);
+            }
+            let func_dir = functions_dir.join(&safe_slug);
             fs::create_dir_all(&func_dir)?;
 
             // Save function metadata
@@ -87,18 +104,25 @@ pub async fn run(args: BackupArgs) -> Result<()> {
                 "entrypoint_path": func.entrypoint_path,
                 "import_map_path": func.import_map_path,
             });
-            fs::write(
-                func_dir.join("metadata.json"),
+            write_private_file(
+                &func_dir.join("metadata.json"),
                 serde_json::to_string_pretty(&metadata)?,
             )?;
 
             // Save function files
             for file in &func.files {
-                let file_path = func_dir.join(&file.name);
+                let safe_name = safe_relative_path(&file.name).map_err(|error| {
+                    anyhow::anyhow!(
+                        "Unsafe file path '{}' in function '{}': {error}",
+                        file.name,
+                        func.slug
+                    )
+                })?;
+                let file_path = func_dir.join(&safe_name);
                 if let Some(parent) = file_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&file_path, &file.content)?;
+                write_private_file(&file_path, file.content.as_bytes())?;
             }
 
             info!("Backed up function: {}", func.slug);
@@ -116,11 +140,11 @@ pub async fn run(args: BackupArgs) -> Result<()> {
     if project.has_secrets_access() {
         println!("\n{} Backing up secrets...", style("🔐").bold());
 
-        match backup_secrets(&args.project).await? {
+        match backup_secrets(project).await? {
             Some(secrets_backup) => {
                 secrets_count = secrets_backup.secrets.len();
                 let secrets_file = backup_dir.join("secrets.json");
-                fs::write(
+                write_private_file(
                     &secrets_file,
                     serde_json::to_string_pretty(&secrets_backup)?,
                 )?;
@@ -153,11 +177,11 @@ pub async fn run(args: BackupArgs) -> Result<()> {
     if args.include_vault {
         println!("\n{} Backing up vault secrets...", style("🔐").bold());
 
-        match backup_vault(&args.project) {
-            Ok(Some(vault_backup)) => {
+        match backup_vault(project)? {
+            Some(vault_backup) => {
                 vault_count = vault_backup.secrets.len();
                 let vault_file = backup_dir.join("vault_secrets.json");
-                fs::write(&vault_file, serde_json::to_string_pretty(&vault_backup)?)?;
+                write_private_file(&vault_file, serde_json::to_string_pretty(&vault_backup)?)?;
                 info!("Vault backup saved to: {}", vault_file.display());
                 println!(
                     "{} Vault backup complete: {} secrets (with values)",
@@ -169,14 +193,11 @@ pub async fn run(args: BackupArgs) -> Result<()> {
                     style("⚠").yellow()
                 );
             }
-            Ok(None) => {
+            None => {
                 println!(
                     "{} No vault secrets found or vault not enabled",
                     style("ℹ").blue()
                 );
-            }
-            Err(e) => {
-                println!("{} Vault backup failed: {}", style("⚠").yellow(), e);
             }
         }
     }
@@ -197,6 +218,14 @@ pub async fn run(args: BackupArgs) -> Result<()> {
         let transfer = StorageTransfer::new(storage).parallel(config.defaults.parallel_transfers);
 
         let stats = transfer.download_all(&storage_dir).await?;
+        if stats.errors > 0 {
+            println!(
+                "{} Storage backup finished with errors: {}",
+                style("⚠").yellow(),
+                stats
+            );
+            bail!("Storage backup failed for {} object(s)", stats.errors);
+        }
         println!("{} Storage backup complete: {}", style("✓").green(), stats);
     }
 
@@ -211,7 +240,7 @@ pub async fn run(args: BackupArgs) -> Result<()> {
         secrets_count,
         include_vault: vault_count > 0,
         vault_count,
-        compressed: args.compress,
+        compressed: compress,
     };
 
     let metadata_file = backup_dir.join("metadata.json");

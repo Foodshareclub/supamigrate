@@ -4,7 +4,7 @@ Thanks for your interest in contributing! Here's how to get started.
 
 ## Development Setup
 
-1. **Install Rust** (1.75+)
+1. **Install Rust** (1.88+)
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    ```
@@ -27,8 +27,9 @@ Thanks for your interest in contributing! Here's how to get started.
 
 ## Code Style
 
-- Run `cargo fmt` before committing
-- Run `cargo clippy` and fix warnings
+- Run `cargo fmt --all -- --check` before committing
+- Run the CI clippy command and fix warnings:
+  `cargo clippy --all-targets --all-features -- -D warnings -D clippy::all -D clippy::pedantic -A clippy::module_name_repetitions`
 - Add tests for new functionality
 - Update documentation for user-facing changes
 
@@ -54,16 +55,14 @@ test: add integration tests for backup
 
 ### Unit tests
 ```bash
-cargo test
+cargo test --all-features
 ```
 
-### Integration tests (requires Supabase)
-```bash
-# Set up test projects first
-export TEST_SOURCE_PROJECT=...
-export TEST_TARGET_PROJECT=...
-cargo test --features integration
-```
+Unit tests cover config defaults and path handling, CLI argument validation,
+SQL transformation, command construction (password isolation and
+`ON_ERROR_STOP`), tar/path safety, and local recursive restore helpers. Tests
+that need live Supabase projects are not included; validate end-to-end changes
+against disposable projects before releasing.
 
 ## Releasing
 

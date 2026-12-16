@@ -1,6 +1,7 @@
+use crate::config::DatabaseTarget;
+use crate::db::psql_query;
 use crate::error::{Result, SupamigrateError};
 use serde::{Deserialize, Serialize};
-use std::process::{Command, Stdio};
 use tracing::debug;
 
 /// A secret stored in Supabase Vault
@@ -22,37 +23,94 @@ pub struct VaultBackup {
     pub exported_at: String,
 }
 
+/// Quote a string as a PostgreSQL SQL literal (standard_conforming_strings=on).
+fn sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn list_secrets_sql() -> &'static str {
+    r"
+            SELECT COALESCE(
+                json_agg(
+                    json_build_object(
+                        'id', id::text,
+                        'name', name,
+                        'secret', decrypted_secret,
+                        'description', description,
+                        'created_at', created_at::text,
+                        'updated_at', updated_at::text
+                    )
+                ),
+                '[]'::json
+            )::text
+            FROM vault.decrypted_secrets
+        "
+}
+
+/// Supabase signature: vault.create_secret(new_secret, new_name, new_description).
+fn create_secret_sql(name: &str, value: &str, description: Option<&str>) -> String {
+    if let Some(desc) = description {
+        format!(
+            "SELECT vault.create_secret({}, {}, {})::text",
+            sql_literal(value),
+            sql_literal(name),
+            sql_literal(desc)
+        )
+    } else {
+        format!(
+            "SELECT vault.create_secret({}, {})::text",
+            sql_literal(value),
+            sql_literal(name)
+        )
+    }
+}
+
+/// Supabase signature: vault.update_secret(secret_id, new_secret, new_name, new_description).
+fn update_secret_sql(
+    id: &str,
+    new_value: &str,
+    new_name: Option<&str>,
+    new_description: Option<&str>,
+) -> String {
+    let name_part = new_name.map_or_else(|| "NULL".to_string(), sql_literal);
+    let desc_part = new_description.map_or_else(|| "NULL".to_string(), sql_literal);
+    format!(
+        "SELECT vault.update_secret({}, {}, {}, {})",
+        sql_literal(id),
+        sql_literal(new_value),
+        name_part,
+        desc_part
+    )
+}
+
+fn secret_exists_sql(name: &str) -> String {
+    format!(
+        "SELECT COUNT(*) FROM vault.secrets WHERE name = {}",
+        sql_literal(name)
+    )
+}
+
 /// Client for interacting with Supabase Vault via SQL
 pub struct VaultClient {
-    db_url: String,
+    target: DatabaseTarget,
 }
 
 impl VaultClient {
-    pub fn new(db_url: String) -> Self {
-        Self { db_url }
+    pub fn new(target: DatabaseTarget) -> Self {
+        Self { target }
     }
 
-    /// Execute a SQL query and return the output
+    /// Execute a SQL query through stdin and return stdout. Secret values are
+    /// never placed in argv or logged.
     fn query(&self, sql: &str) -> Result<String> {
-        let mut cmd = Command::new("psql");
-        cmd.arg(&self.db_url)
-            .arg("-t") // Tuples only (no headers)
-            .arg("-A") // Unaligned output
-            .arg("-c")
-            .arg(sql)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        debug!("Executing vault query: {}", sql);
-
-        let output = cmd.output()?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(SupamigrateError::Vault(format!("Query failed: {}", stderr)));
-        }
-
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        debug!("Executing vault SQL query");
+        let output = psql_query(&self.target, sql).map_err(|error| match error {
+            SupamigrateError::PsqlNotFound => SupamigrateError::Vault(
+                "psql not found. Please install PostgreSQL client tools.".to_string(),
+            ),
+            other => SupamigrateError::Vault(format!("Query failed: {other}")),
+        })?;
+        Ok(output.trim().to_string())
     }
 
     /// Execute a SQL query that returns JSON
@@ -61,8 +119,8 @@ impl VaultClient {
         if output.is_empty() {
             return Err(SupamigrateError::Vault("Empty response".to_string()));
         }
-        serde_json::from_str(&output).map_err(|e| {
-            SupamigrateError::Vault(format!("Failed to parse JSON: {} - Output: {}", e, output))
+        serde_json::from_str(&output).map_err(|error| {
+            SupamigrateError::Vault(format!("Failed to parse vault JSON response: {error}"))
         })
     }
 
@@ -80,24 +138,7 @@ impl VaultClient {
             return Ok(vec![]);
         }
 
-        let sql = r"
-            SELECT COALESCE(
-                json_agg(
-                    json_build_object(
-                        'id', id::text,
-                        'name', name,
-                        'secret', secret,
-                        'description', description,
-                        'created_at', created_at::text,
-                        'updated_at', updated_at::text
-                    )
-                ),
-                '[]'::json
-            )::text
-            FROM vault.decrypted_secrets
-        ";
-
-        self.query_json(sql)
+        self.query_json(list_secrets_sql())
     }
 
     /// Create a new secret in the vault
@@ -107,24 +148,7 @@ impl VaultClient {
         value: &str,
         description: Option<&str>,
     ) -> Result<String> {
-        // Escape single quotes in values
-        let name_escaped = name.replace('\'', "''");
-        let value_escaped = value.replace('\'', "''");
-
-        let sql = if let Some(desc) = description {
-            let desc_escaped = desc.replace('\'', "''");
-            format!(
-                "SELECT vault.create_secret('{}', '{}', '{}')::text",
-                name_escaped, value_escaped, desc_escaped
-            )
-        } else {
-            format!(
-                "SELECT vault.create_secret('{}', '{}')::text",
-                name_escaped, value_escaped
-            )
-        };
-
-        self.query(&sql)
+        self.query(&create_secret_sql(name, value, description))
     }
 
     /// Update an existing secret
@@ -136,22 +160,7 @@ impl VaultClient {
         new_name: Option<&str>,
         new_description: Option<&str>,
     ) -> Result<()> {
-        let value_escaped = new_value.replace('\'', "''");
-        let name_part = new_name.map_or_else(
-            || "NULL".to_string(),
-            |n| format!("'{}'", n.replace('\'', "''")),
-        );
-        let desc_part = new_description.map_or_else(
-            || "NULL".to_string(),
-            |d| format!("'{}'", d.replace('\'', "''")),
-        );
-
-        let sql = format!(
-            "SELECT vault.update_secret('{}', '{}', {}, {})",
-            id, value_escaped, name_part, desc_part
-        );
-
-        self.query(&sql)?;
+        self.query(&update_secret_sql(id, new_value, new_name, new_description))?;
         Ok(())
     }
 
@@ -170,10 +179,7 @@ impl VaultClient {
 
         for secret in &backup.secrets {
             // Check if secret with same name exists
-            let check_sql = format!(
-                "SELECT COUNT(*) FROM vault.decrypted_secrets WHERE name = '{}'",
-                secret.name.replace('\'', "''")
-            );
+            let check_sql = secret_exists_sql(&secret.name);
             let exists = self.query(&check_sql)?.parse::<i32>().unwrap_or(0) > 0;
 
             if exists {
@@ -210,5 +216,52 @@ mod tests {
         let json = serde_json::to_string_pretty(&backup).unwrap();
         assert!(json.contains("API_KEY"));
         assert!(json.contains("secret_value"));
+    }
+
+    #[test]
+    fn test_sql_literal_escapes_quotes_and_preserves_text() {
+        assert_eq!(sql_literal("plain"), "'plain'");
+        assert_eq!(sql_literal("it's"), "'it''s'");
+        assert_eq!(sql_literal("line1\nline2\\path"), "'line1\nline2\\path'");
+    }
+
+    #[test]
+    fn list_secrets_sql_reads_plaintext_decrypted_secret() {
+        let sql = list_secrets_sql();
+        assert!(sql.contains("'secret', decrypted_secret"));
+        assert!(!sql.contains("'secret', secret"));
+        assert!(sql.contains("FROM vault.decrypted_secrets"));
+    }
+
+    #[test]
+    fn create_secret_sql_matches_supabase_argument_order() {
+        assert_eq!(
+            create_secret_sql("API_KEY", "s3cr3t", Some("prod key")),
+            "SELECT vault.create_secret('s3cr3t', 'API_KEY', 'prod key')::text"
+        );
+        assert_eq!(
+            create_secret_sql("API_KEY", "s3cr3t", None),
+            "SELECT vault.create_secret('s3cr3t', 'API_KEY')::text"
+        );
+    }
+
+    #[test]
+    fn update_secret_sql_matches_supabase_argument_order() {
+        assert_eq!(
+            update_secret_sql("uuid-1", "new-value", Some("NEW_NAME"), Some("desc")),
+            "SELECT vault.update_secret('uuid-1', 'new-value', 'NEW_NAME', 'desc')"
+        );
+        assert_eq!(
+            update_secret_sql("uuid-1", "new-value", None, None),
+            "SELECT vault.update_secret('uuid-1', 'new-value', NULL, NULL)"
+        );
+    }
+
+    #[test]
+    fn secret_exists_sql_uses_secrets_table_and_escapes_name() {
+        assert_eq!(
+            secret_exists_sql("it's"),
+            "SELECT COUNT(*) FROM vault.secrets WHERE name = 'it''s'"
+        );
     }
 }

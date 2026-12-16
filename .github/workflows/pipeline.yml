@@ -828,18 +828,22 @@ jobs:
     runs-on: self-hosted
     if: vars.ENABLE_BACKUPS == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     outputs:
-      timestamp: ${{ steps.dump.outputs.timestamp }}
+      timestamp: ${{ steps.timestamp.outputs.timestamp }}
 
     steps:
+      - name: Generate timestamp
+        id: timestamp
+        run: echo "timestamp=$(date -u +%Y%m%d_%H%M%S)" >> "$GITHUB_OUTPUT"
+
       - name: Dump PostgreSQL database via SSH
-        id: dump
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.VPS_HOST }}
           username: organic
           key: ${{ secrets.VPS_SSH_KEY }}
           script: |
-            TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+            set -eu
+            TIMESTAMP="${{ steps.timestamp.outputs.timestamp }}"
             mkdir -p /tmp/supabase-backup
             
             echo "📦 Dumping database..."
@@ -847,20 +851,26 @@ jobs:
               -U postgres \
               -d postgres \
               --no-owner --no-acl \
-              -Fc > /tmp/supabase-backup/database_${TIMESTAMP}.dump
+              -Fc > "/tmp/supabase-backup/database_${TIMESTAMP}.dump"
             
-            echo "timestamp=${TIMESTAMP}" >> $GITHUB_OUTPUT
             echo "✅ Database dump complete"
             ls -lh /tmp/supabase-backup/
 
       - name: Download backup from VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          TIMESTAMP: ${{ steps.timestamp.outputs.timestamp }}
         run: |
+          set -euo pipefail
+          rm -rf dumps
           mkdir -p dumps
-          echo "${{ secrets.VPS_SSH_KEY }}" > /tmp/ssh_key
-          chmod 600 /tmp/ssh_key
-          scp -i /tmp/ssh_key -o StrictHostKeyChecking=no \
-            organic@${{ secrets.VPS_HOST }}:/tmp/supabase-backup/*.dump dumps/
-          rm /tmp/ssh_key
+          SSH_KEY="$(mktemp)"
+          trap 'rm -f "$SSH_KEY"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$SSH_KEY"
+          chmod 600 "$SSH_KEY"
+          scp -i "$SSH_KEY" -o StrictHostKeyChecking=accept-new \
+            "organic@${VPS_HOST}:/tmp/supabase-backup/database_${TIMESTAMP}.dump" dumps/
           ls -lh dumps/
 
       - name: Upload artifact
@@ -884,6 +894,7 @@ jobs:
           username: organic
           key: ${{ secrets.VPS_SSH_KEY }}
           script: |
+            set -eu
             TIMESTAMP="${{ needs.backup-database.outputs.timestamp }}"
             mkdir -p /tmp/supabase-backup
             
@@ -914,17 +925,24 @@ jobs:
               ORDER BY n.nspname, c.relname, pol.polname;
             " > /tmp/supabase-backup/rls_policies_${TIMESTAMP}.sql
             
-            POLICY_COUNT=$(grep -c "CREATE POLICY" /tmp/supabase-backup/rls_policies_${TIMESTAMP}.sql 2>/dev/null || echo "0")
+            POLICY_COUNT=$(grep -c "CREATE POLICY" "/tmp/supabase-backup/rls_policies_${TIMESTAMP}.sql" || true)
             echo "✅ Extracted $POLICY_COUNT RLS policies"
 
       - name: Download backup from VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          TIMESTAMP: ${{ needs.backup-database.outputs.timestamp }}
         run: |
+          set -euo pipefail
+          rm -rf dumps
           mkdir -p dumps
-          echo "${{ secrets.VPS_SSH_KEY }}" > /tmp/ssh_key
-          chmod 600 /tmp/ssh_key
-          scp -i /tmp/ssh_key -o StrictHostKeyChecking=no \
-            organic@${{ secrets.VPS_HOST }}:/tmp/supabase-backup/*.sql dumps/
-          rm /tmp/ssh_key
+          SSH_KEY="$(mktemp)"
+          trap 'rm -f "$SSH_KEY"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$SSH_KEY"
+          chmod 600 "$SSH_KEY"
+          scp -i "$SSH_KEY" -o StrictHostKeyChecking=accept-new \
+            "organic@${VPS_HOST}:/tmp/supabase-backup/rls_policies_${TIMESTAMP}.sql" dumps/
           ls -lh dumps/
 
       - name: Upload artifact
@@ -948,6 +966,7 @@ jobs:
           username: organic
           key: ${{ secrets.VPS_SSH_KEY }}
           script: |
+            set -eu
             TIMESTAMP="${{ needs.backup-database.outputs.timestamp }}"
             mkdir -p /tmp/supabase-backup
             
@@ -986,18 +1005,26 @@ jobs:
               ORDER BY n.nspname, p.proname;
             " > /tmp/supabase-backup/functions_${TIMESTAMP}.sql
             
-            TRIGGER_COUNT=$(grep -c "CREATE TRIGGER" /tmp/supabase-backup/triggers_${TIMESTAMP}.sql 2>/dev/null || echo "0")
-            FUNC_COUNT=$(grep -c "CREATE.*FUNCTION" /tmp/supabase-backup/functions_${TIMESTAMP}.sql 2>/dev/null || echo "0")
+            TRIGGER_COUNT=$(grep -c "CREATE TRIGGER" "/tmp/supabase-backup/triggers_${TIMESTAMP}.sql" || true)
+            FUNC_COUNT=$(grep -c "CREATE.*FUNCTION" "/tmp/supabase-backup/functions_${TIMESTAMP}.sql" || true)
             echo "✅ Extracted $TRIGGER_COUNT triggers, $FUNC_COUNT functions"
 
       - name: Download backup from VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          TIMESTAMP: ${{ needs.backup-database.outputs.timestamp }}
         run: |
+          set -euo pipefail
+          rm -rf dumps
           mkdir -p dumps
-          echo "${{ secrets.VPS_SSH_KEY }}" > /tmp/ssh_key
-          chmod 600 /tmp/ssh_key
-          scp -i /tmp/ssh_key -o StrictHostKeyChecking=no \
-            "organic@${{ secrets.VPS_HOST }}:/tmp/supabase-backup/{triggers,functions}_*.sql" dumps/
-          rm /tmp/ssh_key
+          SSH_KEY="$(mktemp)"
+          trap 'rm -f "$SSH_KEY"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$SSH_KEY"
+          chmod 600 "$SSH_KEY"
+          scp -i "$SSH_KEY" -o StrictHostKeyChecking=accept-new \
+            "organic@${VPS_HOST}:/tmp/supabase-backup/triggers_${TIMESTAMP}.sql" \
+            "organic@${VPS_HOST}:/tmp/supabase-backup/functions_${TIMESTAMP}.sql" dumps/
           ls -lh dumps/
 
       - name: Upload artifact
@@ -1016,38 +1043,53 @@ jobs:
     steps:
       - name: Install Supabase CLI
         run: |
-          # Download latest Supabase CLI binary
-          curl -fsSL https://github.com/supabase/cli/releases/latest/download/supabase_linux_amd64.tar.gz | tar -xz
-          sudo mv supabase /usr/local/bin/
-          supabase --version
+          set -euo pipefail
+          mkdir -p .tools
+          curl -fsSL https://github.com/supabase/cli/releases/latest/download/supabase_linux_amd64.tar.gz | tar -xz -C .tools
+          .tools/supabase --version
 
       - name: Download edge functions
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          TIMESTAMP: ${{ needs.backup-database.outputs.timestamp }}
         run: |
-          mkdir -p dumps/functions
-          PROJECT_REF=$(echo "${{ secrets.SUPABASE_URL }}" | sed -n 's|https://\([^.]*\)\.supabase\.co.*|\1|p')
-          TIMESTAMP="${{ needs.backup-database.outputs.timestamp }}"
+          set -euo pipefail
+          WORKSPACE="$PWD"
+          TOOLS_DIR="${WORKSPACE}/.tools"
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "$WORKDIR" "$WORKSPACE/dumps/functions"' EXIT
+          rm -rf "$WORKSPACE/dumps/functions"
+          rm -f "$WORKSPACE"/dumps/edge_functions_*.tar.gz
+          mkdir -p "$WORKSPACE/dumps/functions"
+
+          PROJECT_REF=$(printf '%s' "$SUPABASE_URL" | sed -n 's|https://\([^.]*\)\.supabase\.co.*|\1|p')
+          if [ -z "$PROJECT_REF" ]; then
+            echo "::error::SUPABASE_URL secret is missing or not a *.supabase.co URL"
+            exit 1
+          fi
 
           echo "📦 Backing up edge functions for: $PROJECT_REF"
 
-          FUNCTIONS=$(supabase functions list --project-ref "$PROJECT_REF" 2>/dev/null | tail -n +2 | awk '{print $1}' | grep -v '^$' || true)
+          cd "$WORKDIR"
+          LIST_OUTPUT=$("${TOOLS_DIR}/supabase" functions list --project-ref "$PROJECT_REF")
+          FUNCTIONS=$(printf '%s\n' "$LIST_OUTPUT" | tail -n +2 | awk '{print $1}' | grep -v '^$' || true)
 
           if [ -n "$FUNCTIONS" ]; then
             for FUNC_NAME in $FUNCTIONS; do
               echo "  Downloading: $FUNC_NAME"
-              supabase functions download "$FUNC_NAME" --project-ref "$PROJECT_REF" || true
+              "${TOOLS_DIR}/supabase" functions download "$FUNC_NAME" --project-ref "$PROJECT_REF"
             done
-            mv supabase/functions/* dumps/functions/ 2>/dev/null || true
-            tar -czf "dumps/edge_functions_${TIMESTAMP}.tar.gz" -C dumps/functions .
-            EDGE_COUNT=$(echo "$FUNCTIONS" | wc -l | tr -d ' ')
+            mv supabase/functions/* "$WORKSPACE/dumps/functions/"
+            tar -czf "$WORKSPACE/dumps/edge_functions_${TIMESTAMP}.tar.gz" -C "$WORKSPACE/dumps/functions" .
+            EDGE_COUNT=$(printf '%s\n' "$FUNCTIONS" | wc -l | tr -d ' ')
             echo "✅ Backed up $EDGE_COUNT edge functions"
           else
             echo "⚠️ No edge functions found"
-            touch "dumps/edge_functions_${TIMESTAMP}.tar.gz"
+            tar -czf "$WORKSPACE/dumps/edge_functions_${TIMESTAMP}.tar.gz" --files-from /dev/null
           fi
-          rm -rf dumps/functions supabase/
-          ls -lh dumps/
-        env:
-          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          rm -rf "$WORKSPACE/dumps/functions"
+          ls -lh "$WORKSPACE/dumps/"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -1066,24 +1108,40 @@ jobs:
 
     steps:
       - name: Export auth configuration
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          TIMESTAMP: ${{ needs.backup-database.outputs.timestamp }}
         run: |
+          set -euo pipefail
+          rm -rf dumps
           mkdir -p dumps
-          TIMESTAMP="${{ needs.backup-database.outputs.timestamp }}"
-          PROJECT_REF=$(echo "${{ secrets.SUPABASE_URL }}" | sed -n 's|https://\([^.]*\)\.supabase\.co.*|\1|p')
+          PROJECT_REF=$(printf '%s' "$SUPABASE_URL" | sed -n 's|https://\([^.]*\)\.supabase\.co.*|\1|p')
+          if [ -z "$PROJECT_REF" ]; then
+            echo "::error::SUPABASE_URL secret is missing or not a *.supabase.co URL"
+            exit 1
+          fi
 
           echo "🔑 Backing up auth configuration..."
 
           # Get auth config via Management API
-          curl -s "https://api.supabase.com/v1/projects/${PROJECT_REF}/config/auth" \
-            -H "Authorization: Bearer ${{ secrets.SUPABASE_ACCESS_TOKEN }}" \
+          curl -fsS --retry 3 "https://api.supabase.com/v1/projects/${PROJECT_REF}/config/auth" \
+            -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" \
             -H "Content-Type: application/json" \
-            > dumps/auth_config_${TIMESTAMP}.json
+            > "dumps/auth_config_${TIMESTAMP}.json"
 
-          # Get auth providers
-          curl -s "https://api.supabase.com/v1/projects/${PROJECT_REF}/config/auth/sso/providers" \
-            -H "Authorization: Bearer ${{ secrets.SUPABASE_ACCESS_TOKEN }}" \
-            -H "Content-Type: application/json" \
-            > dumps/auth_providers_${TIMESTAMP}.json || echo "[]" > dumps/auth_providers_${TIMESTAMP}.json
+          # Get auth providers (404 means no SSO providers configured)
+          HTTP_STATUS=$(curl -sS --retry 3 -o "dumps/auth_providers_${TIMESTAMP}.json" -w '%{http_code}' \
+            "https://api.supabase.com/v1/projects/${PROJECT_REF}/config/auth/sso/providers" \
+            -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" \
+            -H "Content-Type: application/json")
+          if [ "$HTTP_STATUS" = "404" ]; then
+            printf '[]\n' > "dumps/auth_providers_${TIMESTAMP}.json"
+          elif [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+            echo "::error::Failed to fetch auth SSO providers (HTTP ${HTTP_STATUS})"
+            cat "dumps/auth_providers_${TIMESTAMP}.json"
+            exit 1
+          fi
 
           echo "✅ Auth config backup complete"
           ls -lh dumps/
@@ -1103,22 +1161,30 @@ jobs:
 
     steps:
       - name: Export function secrets (names only)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          TIMESTAMP: ${{ needs.backup-database.outputs.timestamp }}
         run: |
+          set -euo pipefail
+          rm -rf dumps
           mkdir -p dumps
-          TIMESTAMP="${{ needs.backup-database.outputs.timestamp }}"
-          PROJECT_REF=$(echo "${{ secrets.SUPABASE_URL }}" | sed -n 's|https://\([^.]*\)\.supabase\.co.*|\1|p')
+          PROJECT_REF=$(printf '%s' "$SUPABASE_URL" | sed -n 's|https://\([^.]*\)\.supabase\.co.*|\1|p')
+          if [ -z "$PROJECT_REF" ]; then
+            echo "::error::SUPABASE_URL secret is missing or not a *.supabase.co URL"
+            exit 1
+          fi
 
           echo "🔒 Backing up edge function secret names..."
 
           # Get secret names (values are not exposed via API for security)
-          curl -s "https://api.supabase.com/v1/projects/${PROJECT_REF}/secrets" \
-            -H "Authorization: Bearer ${{ secrets.SUPABASE_ACCESS_TOKEN }}" \
+          curl -fsS --retry 3 "https://api.supabase.com/v1/projects/${PROJECT_REF}/secrets" \
+            -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" \
             -H "Content-Type: application/json" \
             | jq '[.[] | {name: .name}]' \
-            > dumps/secrets_${TIMESTAMP}.json
+            > "dumps/secrets_${TIMESTAMP}.json"
 
           echo "✅ Secrets backup complete (names only, values not exposed)"
-          cat dumps/secrets_${TIMESTAMP}.json
           ls -lh dumps/
 
       - name: Upload artifact
@@ -1143,31 +1209,43 @@ jobs:
           sudo apt-get install -y postgresql-client-17
 
       - name: Export pg_cron jobs
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          SUPABASE_DB_USER: ${{ secrets.SUPABASE_DB_USER }}
+          SUPABASE_DB_PASS: ${{ secrets.SUPABASE_DB_PASS }}
+          TIMESTAMP: ${{ needs.backup-database.outputs.timestamp }}
         run: |
+          set -euo pipefail
+          rm -rf dumps
           mkdir -p dumps
-          TIMESTAMP="${{ needs.backup-database.outputs.timestamp }}"
 
           echo "⏰ Backing up cron jobs..."
 
-          PGPASSWORD="${{ secrets.SUPABASE_DB_PASS }}" psql \
-            -h "${{ secrets.VPS_HOST }}" \
+          HAS_PG_CRON=$(PGPASSWORD="$SUPABASE_DB_PASS" psql \
+            -h "$VPS_HOST" \
             -p 54322 \
-            -U "${{ secrets.SUPABASE_DB_USER }}" \
+            -U "$SUPABASE_DB_USER" \
             -d postgres \
-            -c "
-              SELECT '-- Cron Jobs Export' AS header;
-              SELECT format(
-                'SELECT cron.schedule(%L, %L, %L);',
-                jobname,
-                schedule,
-                command
-              )
-              FROM cron.job
-              ORDER BY jobname;
-            " -t -A > dumps/cron_jobs_${TIMESTAMP}.sql 2>/dev/null || echo "-- No cron jobs or pg_cron not installed" > dumps/cron_jobs_${TIMESTAMP}.sql
+            -X -t -A \
+            -c "SELECT 1 FROM pg_extension WHERE extname = 'pg_cron'")
+
+          if [ "$HAS_PG_CRON" = "1" ]; then
+            {
+              echo "-- Cron Jobs Export"
+              PGPASSWORD="$SUPABASE_DB_PASS" psql \
+                -h "$VPS_HOST" \
+                -p 54322 \
+                -U "$SUPABASE_DB_USER" \
+                -d postgres \
+                -X -t -A \
+                -c "SELECT format('SELECT cron.schedule(%L, %L, %L);', jobname, schedule, command) FROM cron.job ORDER BY jobname;"
+            } > "dumps/cron_jobs_${TIMESTAMP}.sql"
+          else
+            echo "-- pg_cron is not installed" > "dumps/cron_jobs_${TIMESTAMP}.sql"
+          fi
 
           echo "✅ Cron jobs backup complete"
-          cat dumps/cron_jobs_${TIMESTAMP}.sql
+          cat "dumps/cron_jobs_${TIMESTAMP}.sql"
           ls -lh dumps/
 
       - name: Upload artifact
@@ -1184,6 +1262,9 @@ jobs:
     needs: [backup-database, backup-rls-policies, backup-triggers, backup-edge-functions, backup-auth-config, backup-secrets, backup-cron-jobs]
 
     steps:
+      - name: Clean previous downloads
+        run: rm -rf dumps
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -1192,15 +1273,19 @@ jobs:
           merge-multiple: true
 
       - name: Check R2 capacity
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY: ${{ secrets.R2_ACCESS_KEY }}
+          R2_SECRET_KEY: ${{ secrets.R2_SECRET_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
-          curl -sO https://dl.min.io/client/mc/release/linux-amd64/mc
+          set -euo pipefail
+          curl -fsSO https://dl.min.io/client/mc/release/linux-amd64/mc
           chmod +x mc
-          ./mc alias set r2 ${{ secrets.R2_ENDPOINT }} \
-            ${{ secrets.R2_ACCESS_KEY }} \
-            ${{ secrets.R2_SECRET_KEY }}
+          ./mc alias set r2 "$R2_ENDPOINT" "$R2_ACCESS_KEY" "$R2_SECRET_KEY"
 
-          # Get current bucket usage
-          BUCKET_SIZE=$(./mc du r2/${{ secrets.R2_BUCKET }}/ --json 2>/dev/null | jq -r '.size // 0' || echo 0)
+          # Get current bucket usage (sum all JSON entries if mc emits more than one)
+          BUCKET_SIZE=$(./mc du --json "r2/${R2_BUCKET}/" | jq -s 'map(.size // 0) | add // 0')
           BUCKET_SIZE_MB=$((BUCKET_SIZE / 1024 / 1024))
 
           # Get today's backup size
@@ -1231,26 +1316,32 @@ jobs:
           fi
 
       - name: Upload to Cloudflare R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY: ${{ secrets.R2_ACCESS_KEY }}
+          R2_SECRET_KEY: ${{ secrets.R2_SECRET_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
+          set -euo pipefail
           echo "📤 Uploading all backups to R2..."
           ls -lh dumps/
 
-          curl -sO https://dl.min.io/client/mc/release/linux-amd64/mc
-          chmod +x mc
-          ./mc alias set r2 ${{ secrets.R2_ENDPOINT }} \
-            ${{ secrets.R2_ACCESS_KEY }} \
-            ${{ secrets.R2_SECRET_KEY }}
+          if [ ! -x ./mc ]; then
+            curl -fsSO https://dl.min.io/client/mc/release/linux-amd64/mc
+            chmod +x mc
+          fi
+          ./mc alias set r2 "$R2_ENDPOINT" "$R2_ACCESS_KEY" "$R2_SECRET_KEY"
 
-          DATE=$(date +%Y-%m-%d)
-          ./mc cp dumps/* r2/${{ secrets.R2_BUCKET }}/${DATE}/
+          DATE=$(date -u +%Y-%m-%d)
+          ./mc cp dumps/* "r2/${R2_BUCKET}/${DATE}/"
 
           # Cleanup: remove backups older than 30 days
-          ./mc rm --recursive --force --older-than 30d r2/${{ secrets.R2_BUCKET }}/ || true
+          ./mc rm --recursive --force --older-than 30d "r2/${R2_BUCKET}/" || echo "::warning::R2 retention cleanup failed"
 
           echo "✅ Upload complete"
-          ./mc ls r2/${{ secrets.R2_BUCKET }}/${DATE}/
+          ./mc ls "r2/${R2_BUCKET}/${DATE}/"
 
           echo ""
           echo "📊 Final bucket usage:"
-          ./mc du r2/${{ secrets.R2_BUCKET }}/ -h
+          ./mc du "r2/${R2_BUCKET}/" -h
 

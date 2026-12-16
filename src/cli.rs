@@ -1,6 +1,16 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+fn parse_positive_usize(value: &str) -> Result<usize, String> {
+    let parsed: usize = value
+        .parse()
+        .map_err(|e| format!("invalid number '{value}': {e}"))?;
+    if parsed == 0 {
+        return Err("must be at least 1".to_string());
+    }
+    Ok(parsed)
+}
+
 #[derive(Parser)]
 #[command(
     name = "supamigrate",
@@ -71,23 +81,23 @@ pub struct MigrateArgs {
     #[arg(long, default_value = "false")]
     pub include_storage: bool,
 
-    /// Include edge functions
+    /// Include edge functions (requires access_token on both projects)
     #[arg(long, default_value = "false")]
     pub include_functions: bool,
 
     /// Schema only (no data)
-    #[arg(long, default_value = "false")]
+    #[arg(long, conflicts_with = "data_only")]
     pub schema_only: bool,
 
     /// Data only (no schema)
-    #[arg(long, default_value = "false")]
+    #[arg(long, conflicts_with = "schema_only")]
     pub data_only: bool,
 
     /// Exclude specific tables (comma-separated)
     #[arg(long, value_delimiter = ',')]
     pub exclude_tables: Option<Vec<String>>,
 
-    /// Exclude specific schemas (comma-separated)
+    /// Exclude additional schemas (comma-separated, added to configured defaults)
     #[arg(long, value_delimiter = ',')]
     pub exclude_schemas: Option<Vec<String>>,
 
@@ -122,18 +132,26 @@ pub struct BackupArgs {
     #[arg(long, default_value = "false")]
     pub no_functions: bool,
 
+    /// Include edge functions (included by default; kept for compatibility)
+    #[arg(long, default_value = "false", conflicts_with = "no_functions")]
+    pub include_functions: bool,
+
     /// Schema only (no data)
     #[arg(long, default_value = "false")]
     pub schema_only: bool,
 
-    /// Compress output with gzip
-    #[arg(long, default_value = "true")]
+    /// Compress database dump with gzip (defaults to config compress_backups)
+    #[arg(long)]
     pub compress: bool,
+
+    /// Do not compress database dump with gzip
+    #[arg(long, conflicts_with = "compress")]
+    pub no_compress: bool,
 }
 
 #[derive(Parser)]
 pub struct RestoreArgs {
-    /// Backup directory or file to restore from
+    /// Backup directory to restore from
     #[arg(long)]
     pub from: PathBuf,
 
@@ -195,9 +213,9 @@ pub enum StorageCommands {
         #[arg(long)]
         bucket: Option<String>,
 
-        /// Number of parallel transfers
-        #[arg(long, default_value = "4")]
-        parallel: usize,
+        /// Number of parallel transfers (defaults to config parallel_transfers)
+        #[arg(long, value_parser = parse_positive_usize)]
+        parallel: Option<usize>,
     },
 
     /// Download storage to local directory
@@ -354,9 +372,9 @@ pub enum ConfigCommands {
         #[arg(long)]
         project_ref: String,
 
-        /// Database password
-        #[arg(long)]
-        db_password: String,
+        /// Database password (prompted securely if omitted)
+        #[arg(long, env = "SUPAMIGRATE_DB_PASSWORD", hide_env_values = true)]
+        db_password: Option<String>,
 
         /// Custom database host (for example, the Supabase Supavisor session pooler)
         #[arg(long)]
@@ -370,12 +388,16 @@ pub enum ConfigCommands {
         #[arg(long)]
         db_user: Option<String>,
 
-        /// Service role key (for storage operations)
+        /// Custom API URL (defaults to https://{project_ref}.supabase.co)
         #[arg(long)]
+        api_url: Option<String>,
+
+        /// Service role key (for storage operations)
+        #[arg(long, env = "SUPAMIGRATE_SERVICE_KEY", hide_env_values = true)]
         service_key: Option<String>,
 
-        /// Personal access token (for secrets operations)
-        #[arg(long)]
+        /// Personal access token (for edge functions and secrets operations)
+        #[arg(long, env = "SUPAMIGRATE_ACCESS_TOKEN", hide_env_values = true)]
         access_token: Option<String>,
     },
 
@@ -384,4 +406,94 @@ pub enum ConfigCommands {
 
     /// Show current config
     Show,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_global_config_and_verbose_flags() {
+        let cli = Cli::try_parse_from([
+            "supamigrate",
+            "--config",
+            "custom.toml",
+            "--verbose",
+            "config",
+            "list",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.config.as_deref(),
+            Some(std::path::Path::new("custom.toml"))
+        );
+        assert!(cli.verbose);
+        assert!(matches!(cli.command, Commands::Config(_)));
+    }
+
+    #[test]
+    fn rejects_schema_only_with_data_only() {
+        let result = Cli::try_parse_from([
+            "supamigrate",
+            "migrate",
+            "--from",
+            "prod",
+            "--to",
+            "staging",
+            "--schema-only",
+            "--data-only",
+        ]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_zero_parallel_transfers() {
+        let result = Cli::try_parse_from([
+            "supamigrate",
+            "storage",
+            "sync",
+            "--from",
+            "prod",
+            "--to",
+            "staging",
+            "--parallel",
+            "0",
+        ]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn backup_compress_flags_conflict_and_default_to_config() {
+        let conflict = Cli::try_parse_from([
+            "supamigrate",
+            "backup",
+            "--project",
+            "prod",
+            "--compress",
+            "--no-compress",
+        ]);
+        assert!(conflict.is_err());
+
+        let args = Cli::try_parse_from(["supamigrate", "backup", "--project", "prod"]).unwrap();
+        match args.command {
+            Commands::Backup(args) => {
+                assert!(!args.compress);
+                assert!(!args.no_compress);
+            }
+            _ => panic!("expected backup command"),
+        }
+    }
+
+    #[test]
+    fn backup_accepts_legacy_include_functions_flag() {
+        let args = Cli::try_parse_from([
+            "supamigrate",
+            "backup",
+            "--project",
+            "prod",
+            "--include-functions",
+        ])
+        .unwrap();
+        assert!(matches!(args.command, Commands::Backup(args) if args.include_functions));
+    }
 }

@@ -12,6 +12,9 @@ pub enum SupamigrateError {
     #[error("Database error: {0}")]
     Database(String),
 
+    #[error("Invalid path: {0}")]
+    InvalidPath(String),
+
     #[error("pg_dump not found. Please install PostgreSQL client tools.")]
     PgDumpNotFound,
 
