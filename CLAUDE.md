@@ -39,8 +39,9 @@ The codebase follows a modular structure with clear separation of concerns:
 src/
 ├── main.rs         # Entry point, tracing setup, command dispatch
 ├── cli.rs          # Clap-based CLI definitions (Commands, Args structs)
-├── config.rs       # TOML config loading from ./supamigrate.toml or ~/.config/supamigrate/
+├── config.rs       # TOML config loading (honors --config), defaults, DatabaseTarget
 ├── error.rs        # Custom error types using thiserror
+├── util.rs         # URL encoding, path safety, private files, secure prompts
 ├── commands/       # Command implementations
 │   ├── migrate.rs  # Project-to-project migration
 │   ├── backup.rs   # Backup to local disk
@@ -70,12 +71,14 @@ src/
 - **CLI parsing**: clap with derive macros and env var support
 - **Error handling**: thiserror for library errors, anyhow for application errors
 - **Progress display**: indicatif for progress bars on storage transfers
-- **Database operations**: Shell out to pg_dump/psql with automatic version detection
+- **Database operations**: Shell out to pg_dump/psql with automatic version detection; password via `PGPASSWORD`, SQL via stdin, `ON_ERROR_STOP=1`
 - **Vault secrets**: Direct SQL queries to `vault.decrypted_secrets` view
+- **Auth tokens**: `service_key` for project Storage API; `access_token` (personal access token) for Edge Functions and Secrets Management API
+- **Path safety**: Validate untrusted paths with `util::safe_relative_path` before joining to local directories
 
 ## Configuration
 
-Config is loaded from (in order): `./supamigrate.toml`, `~/.config/supamigrate/config.toml`, `~/.supamigrate.toml`
+Config is loaded once per command from `--config` / `SUPAMIGRATE_CONFIG`, or in order: `./supamigrate.toml`, `~/.config/supamigrate/config.toml`, `~/.supamigrate.toml`. Defaults exclude Supabase-managed schemas including `auth` and `storage`.
 
 Projects are referenced by alias (e.g., "production", "staging") defined in config.
 

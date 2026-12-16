@@ -1,26 +1,25 @@
 use crate::cli::{VaultArgs, VaultCommands};
-use crate::config::Config;
+use crate::config::{Config, ProjectConfig};
 use crate::db::{VaultBackup, VaultClient};
-use anyhow::Result;
+use crate::util::write_private_file;
+use anyhow::{bail, Result};
 use console::style;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-pub fn run(args: VaultArgs) -> Result<()> {
+pub fn run(args: VaultArgs, config: &Config) -> Result<()> {
     match args.command {
-        VaultCommands::List { project } => list_secrets(&project),
-        VaultCommands::Export { project, output } => export_secrets(&project, &output),
-        VaultCommands::Import { project, file } => import_secrets(&project, &file),
-        VaultCommands::Copy { from, to } => copy_secrets(&from, &to),
+        VaultCommands::List { project } => list_secrets(&project, config),
+        VaultCommands::Export { project, output } => export_secrets(&project, &output, config),
+        VaultCommands::Import { project, file } => import_secrets(&project, &file, config),
+        VaultCommands::Copy { from, to } => copy_secrets(&from, &to, config),
     }
 }
 
-fn list_secrets(project_name: &str) -> Result<()> {
-    let config = Config::load(None)?;
+fn list_secrets(project_name: &str, config: &Config) -> Result<()> {
     let project = config.get_project(project_name)?;
-
-    let client = VaultClient::new(project.db_url());
+    let client = VaultClient::new(project.database_target());
 
     if !client.is_vault_enabled()? {
         println!(
@@ -64,11 +63,9 @@ fn list_secrets(project_name: &str) -> Result<()> {
     Ok(())
 }
 
-fn export_secrets(project_name: &str, output: &Path) -> Result<()> {
-    let config = Config::load(None)?;
+fn export_secrets(project_name: &str, output: &Path, config: &Config) -> Result<()> {
     let project = config.get_project(project_name)?;
-
-    let client = VaultClient::new(project.db_url());
+    let client = VaultClient::new(project.database_target());
 
     if !client.is_vault_enabled()? {
         println!(
@@ -106,7 +103,7 @@ fn export_secrets(project_name: &str, output: &Path) -> Result<()> {
     }
 
     let json = serde_json::to_string_pretty(&backup)?;
-    fs::write(output, json)?;
+    write_private_file(output, json)?;
 
     println!(
         "\n{} Exported {} vault secrets to {}",
@@ -118,20 +115,15 @@ fn export_secrets(project_name: &str, output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn import_secrets(project_name: &str, file: &Path) -> Result<()> {
-    let config = Config::load(None)?;
+fn import_secrets(project_name: &str, file: &Path, config: &Config) -> Result<()> {
     let project = config.get_project(project_name)?;
-
-    let client = VaultClient::new(project.db_url());
+    let client = VaultClient::new(project.database_target());
 
     if !client.is_vault_enabled()? {
-        println!(
-            "{} Vault extension is not enabled in project '{}'",
-            style("⚠").yellow(),
+        bail!(
+            "Vault extension is not enabled in project '{}'. Enable it with: CREATE EXTENSION IF NOT EXISTS supabase_vault",
             project_name
         );
-        println!("  Enable it with: CREATE EXTENSION IF NOT EXISTS supabase_vault");
-        return Ok(());
     }
 
     let content = fs::read_to_string(file)?;
@@ -177,31 +169,25 @@ fn import_secrets(project_name: &str, file: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_secrets(from_name: &str, to_name: &str) -> Result<()> {
-    let config = Config::load(None)?;
+fn copy_secrets(from_name: &str, to_name: &str, config: &Config) -> Result<()> {
     let source = config.get_project(from_name)?;
     let target = config.get_project(to_name)?;
 
-    let source_client = VaultClient::new(source.db_url());
-    let target_client = VaultClient::new(target.db_url());
+    let source_client = VaultClient::new(source.database_target());
+    let target_client = VaultClient::new(target.database_target());
 
     if !source_client.is_vault_enabled()? {
-        println!(
-            "{} Vault extension is not enabled in source project '{}'",
-            style("⚠").yellow(),
+        bail!(
+            "Vault extension is not enabled in source project '{}'. Enable it with: CREATE EXTENSION IF NOT EXISTS supabase_vault",
             from_name
         );
-        return Ok(());
     }
 
     if !target_client.is_vault_enabled()? {
-        println!(
-            "{} Vault extension is not enabled in target project '{}'",
-            style("⚠").yellow(),
+        bail!(
+            "Vault extension is not enabled in target project '{}'. Enable it with: CREATE EXTENSION IF NOT EXISTS supabase_vault",
             to_name
         );
-        println!("  Enable it with: CREATE EXTENSION IF NOT EXISTS supabase_vault");
-        return Ok(());
     }
 
     let backup = source_client.backup()?;
@@ -252,11 +238,8 @@ fn copy_secrets(from_name: &str, to_name: &str) -> Result<()> {
 }
 
 /// Backup vault secrets from a project (called by backup command)
-pub fn backup_vault(project_name: &str) -> Result<Option<VaultBackup>> {
-    let config = Config::load(None)?;
-    let project = config.get_project(project_name)?;
-
-    let client = VaultClient::new(project.db_url());
+pub fn backup_vault(project: &ProjectConfig) -> Result<Option<VaultBackup>> {
+    let client = VaultClient::new(project.database_target());
 
     if !client.is_vault_enabled()? {
         return Ok(None);
@@ -271,16 +254,13 @@ pub fn backup_vault(project_name: &str) -> Result<Option<VaultBackup>> {
 }
 
 /// Restore vault secrets from backup
-pub fn restore_vault(backup: &VaultBackup, project_name: &str) -> Result<usize> {
-    let config = Config::load(None)?;
-    let project = config.get_project(project_name)?;
-
-    let client = VaultClient::new(project.db_url());
+pub fn restore_vault(backup: &VaultBackup, target: &ProjectConfig) -> Result<usize> {
+    let client = VaultClient::new(target.database_target());
 
     if !client.is_vault_enabled()? {
-        return Err(anyhow::anyhow!(
+        bail!(
             "Vault extension is not enabled in target project. Enable it with: CREATE EXTENSION IF NOT EXISTS supabase_vault"
-        ));
+        );
     }
 
     Ok(client.restore(backup)?)

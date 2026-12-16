@@ -10,25 +10,33 @@ db_password = "your-database-password"    # Database password
 # db_host = "aws-0-<region>.pooler.supabase.com"
 # db_port = 5432                           # session mode (pg_dump needs 5432, not 6543)
 # db_user = "postgres.your-project-ref"
-service_key = "your-service-role-key"     # Service role JWT (not anon key)
-access_token = "sbp_xxxxxxxxxxxxx"        # Personal access token (for secrets) - get at supabase.com/dashboard/account/tokens
+# api_url = "https://your-project-ref.supabase.co"  # Optional, for self-hosted/custom API URLs
+service_key = "your-service-role-key"     # Service role JWT (for storage)
+access_token = "sbp_xxxxxxxxxxxxx"        # Personal access token (for edge functions and secrets) - get at supabase.com/dashboard/account/tokens
 
 [projects.staging]
 project_ref = "your-staging-ref"
 db_password = "staging-password"
 service_key = "staging-service-key"
-access_token = "sbp_xxxxxxxxxxxxx"        # Required for secrets backup/restore
+access_token = "sbp_xxxxxxxxxxxxx"        # Required for edge functions and secrets backup/restore
 
 [defaults]
-parallel_transfers = 4    # Concurrent file uploads/downloads
-compress_backups = true   # Gzip database dumps
-
-# Optional: Cloud storage for backups (S3-compatible)
-# Used by CI/CD pipeline for remote backup storage
-[storage.r2]
-endpoint = "https://your-account-id.r2.cloudflarestorage.com"
-bucket = "supabase-backups"
-access_key = "your-r2-access-key"       # R2 Access Key ID
-secret_key = "your-r2-secret-key"       # R2 Secret Access Key
-api_token = "your-cloudflare-api-token" # Cloudflare API token (optional)
-region = "auto"
+parallel_transfers = 4    # Concurrent file uploads/downloads (must be >= 1)
+compress_backups = true   # Gzip database dumps by default
+# Supabase-managed schemas excluded from database dumps by default.
+# Override this list if you need to move one of these schemas.
+excluded_schemas = [
+    "extensions",
+    "graphql",
+    "graphql_public",
+    "net",
+    "pgbouncer",
+    "pgsodium",
+    "pgsodium_masks",
+    "realtime",
+    "supabase_functions",
+    "storage",
+    "auth",
+    "pg_*",
+    "information_schema"
+]

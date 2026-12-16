@@ -1,24 +1,26 @@
 use crate::cli::{SecretsArgs, SecretsCommands};
-use crate::config::Config;
+use crate::config::{Config, ProjectConfig};
 use crate::functions::secrets::{
     generate_env_template, parse_env_file, Secret, SecretsBackup, SecretsClient,
 };
+use crate::util::{read_secret, write_private_file};
 use anyhow::Result;
 use console::style;
 use std::io::{self, Write};
 use std::path::Path;
 
-pub async fn run(args: SecretsArgs) -> Result<()> {
+pub async fn run(args: SecretsArgs, config: &Config) -> Result<()> {
     match args.command {
-        SecretsCommands::List { project } => list_secrets(&project).await,
-        SecretsCommands::Export { project, output } => export_secrets(&project, &output).await,
-        SecretsCommands::Import { project, file } => import_secrets(&project, &file).await,
-        SecretsCommands::Copy { from, to } => copy_secrets(&from, &to).await,
+        SecretsCommands::List { project } => list_secrets(&project, config).await,
+        SecretsCommands::Export { project, output } => {
+            export_secrets(&project, &output, config).await
+        }
+        SecretsCommands::Import { project, file } => import_secrets(&project, &file, config).await,
+        SecretsCommands::Copy { from, to } => copy_secrets(&from, &to, config).await,
     }
 }
 
-async fn list_secrets(project_name: &str) -> Result<()> {
-    let config = Config::load(None)?;
+async fn list_secrets(project_name: &str, config: &Config) -> Result<()> {
     let project = config.get_project(project_name)?;
 
     let access_token = project
@@ -53,8 +55,7 @@ async fn list_secrets(project_name: &str) -> Result<()> {
     Ok(())
 }
 
-async fn export_secrets(project_name: &str, output: &Path) -> Result<()> {
-    let config = Config::load(None)?;
+async fn export_secrets(project_name: &str, output: &Path, config: &Config) -> Result<()> {
     let project = config.get_project(project_name)?;
 
     let access_token = project
@@ -66,7 +67,7 @@ async fn export_secrets(project_name: &str, output: &Path) -> Result<()> {
     let secrets = client.list_secrets().await?;
 
     let template = generate_env_template(&secrets);
-    std::fs::write(output, template)?;
+    write_private_file(output, template)?;
 
     println!(
         "{} Exported {} secret names to {}",
@@ -83,8 +84,7 @@ async fn export_secrets(project_name: &str, output: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn import_secrets(project_name: &str, file: &Path) -> Result<()> {
-    let config = Config::load(None)?;
+async fn import_secrets(project_name: &str, file: &Path, config: &Config) -> Result<()> {
     let project = config.get_project(project_name)?;
 
     let access_token = project
@@ -157,8 +157,7 @@ async fn import_secrets(project_name: &str, file: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn copy_secrets(from_name: &str, to_name: &str) -> Result<()> {
-    let config = Config::load(None)?;
+async fn copy_secrets(from_name: &str, to_name: &str, config: &Config) -> Result<()> {
     let source = config.get_project(from_name)?;
     let target = config.get_project(to_name)?;
 
@@ -198,7 +197,7 @@ async fn copy_secrets(from_name: &str, to_name: &str) -> Result<()> {
         print!("  {} [press Enter to skip]: ", style(&secret.name).cyan());
         io::stdout().flush()?;
 
-        let value = read_password()?;
+        let value = read_secret("")?;
 
         if value.is_empty() {
             println!("    {}", style("(skipped)").dim());
@@ -229,18 +228,8 @@ async fn copy_secrets(from_name: &str, to_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Read password/secret from stdin
-fn read_password() -> Result<String> {
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    Ok(input.trim().to_string())
-}
-
 /// Backup secrets from a project (called by backup command)
-pub async fn backup_secrets(project_name: &str) -> Result<Option<SecretsBackup>> {
-    let config = Config::load(None)?;
-    let project = config.get_project(project_name)?;
-
+pub async fn backup_secrets(project: &ProjectConfig) -> Result<Option<SecretsBackup>> {
     let Some(access_token) = project.access_token.as_ref() else {
         return Ok(None);
     };
@@ -251,16 +240,26 @@ pub async fn backup_secrets(project_name: &str) -> Result<Option<SecretsBackup>>
     Ok(Some(backup))
 }
 
+fn select_secrets_from_file(backup: &SecretsBackup, file_secrets: &[Secret]) -> Vec<Secret> {
+    backup
+        .secrets
+        .iter()
+        .filter_map(|backup_secret| {
+            file_secrets
+                .iter()
+                .find(|secret| secret.name == backup_secret.name && !secret.value.is_empty())
+                .cloned()
+        })
+        .collect()
+}
+
 /// Restore secrets from backup with interactive prompts or env file
 pub async fn restore_secrets(
     backup: &SecretsBackup,
-    project_name: &str,
+    target: &ProjectConfig,
     secrets_file: Option<&Path>,
 ) -> Result<usize> {
-    let config = Config::load(None)?;
-    let project = config.get_project(project_name)?;
-
-    let access_token = project
+    let access_token = target
         .access_token
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Project requires access_token for secrets operations"))?;
@@ -273,18 +272,7 @@ pub async fn restore_secrets(
         // Read from env file
         let content = std::fs::read_to_string(file)?;
         let file_secrets = parse_env_file(&content);
-
-        // Match backup secret names with file values
-        backup
-            .secrets
-            .iter()
-            .filter_map(|backup_secret| {
-                file_secrets
-                    .iter()
-                    .find(|s| s.name == backup_secret.name && !s.value.is_empty())
-                    .cloned()
-            })
-            .collect::<Vec<_>>()
+        select_secrets_from_file(backup, &file_secrets)
     } else {
         // Interactive mode
         println!(
@@ -298,7 +286,7 @@ pub async fn restore_secrets(
             print!("  {} [press Enter to skip]: ", style(&secret.name).cyan());
             io::stdout().flush()?;
 
-            let value = read_password()?;
+            let value = read_secret("")?;
 
             if value.is_empty() {
                 println!("    {}", style("(skipped)").dim());
@@ -317,8 +305,50 @@ pub async fn restore_secrets(
         return Ok(0);
     }
 
-    let client = SecretsClient::new(project.project_ref.clone(), access_token.clone());
+    let client = SecretsClient::new(target.project_ref.clone(), access_token.clone());
     client.create_secrets(&secrets_to_create).await?;
 
     Ok(secrets_to_create.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::functions::secrets::SecretMetadata;
+
+    #[test]
+    fn selects_only_matching_non_empty_secrets_from_file() {
+        let backup = SecretsBackup {
+            secrets: vec![
+                SecretMetadata {
+                    name: "API_KEY".to_string(),
+                },
+                SecretMetadata {
+                    name: "EMPTY".to_string(),
+                },
+                SecretMetadata {
+                    name: "MISSING".to_string(),
+                },
+            ],
+            note: String::new(),
+        };
+        let file_secrets = vec![
+            Secret {
+                name: "API_KEY".to_string(),
+                value: "secret".to_string(),
+            },
+            Secret {
+                name: "EMPTY".to_string(),
+                value: String::new(),
+            },
+            Secret {
+                name: "EXTRA".to_string(),
+                value: "ignored".to_string(),
+            },
+        ];
+        let selected = select_secrets_from_file(&backup, &file_secrets);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "API_KEY");
+        assert_eq!(selected[0].value, "secret");
+    }
 }

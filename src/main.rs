@@ -17,27 +17,53 @@ mod db;
 mod error;
 mod functions;
 mod storage;
+mod util;
 
 use cli::{Cli, Commands};
+use config::Config;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize tracing
-    tracing_subscriber::registry()
-        .with(fmt::layer())
-        .with(EnvFilter::from_default_env().add_directive("supamigrate=info".parse()?))
-        .init();
-
     let cli = Cli::parse();
 
+    let mut filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("supamigrate=info"));
+    if cli.verbose {
+        filter = filter.add_directive("supamigrate=debug".parse()?);
+    }
+    tracing_subscriber::registry()
+        .with(fmt::layer())
+        .with(filter)
+        .init();
+
+    let config_path = cli.config.as_deref();
+
     match cli.command {
-        Commands::Migrate(args) => commands::migrate::run(args).await,
-        Commands::Backup(args) => commands::backup::run(args).await,
-        Commands::Restore(args) => commands::restore::run(args).await,
-        Commands::Storage(args) => commands::storage::run(args).await,
-        Commands::Secrets(args) => commands::secrets::run(args).await,
-        Commands::Vault(args) => commands::vault::run(args),
-        Commands::Config(args) => commands::config::run(args),
+        Commands::Migrate(args) => {
+            let config = Config::load(config_path)?;
+            commands::migrate::run(args, &config).await
+        }
+        Commands::Backup(args) => {
+            let config = Config::load(config_path)?;
+            commands::backup::run(args, &config).await
+        }
+        Commands::Restore(args) => {
+            let config = Config::load(config_path)?;
+            commands::restore::run(args, &config).await
+        }
+        Commands::Storage(args) => {
+            let config = Config::load(config_path)?;
+            commands::storage::run(args, &config).await
+        }
+        Commands::Secrets(args) => {
+            let config = Config::load(config_path)?;
+            commands::secrets::run(args, &config).await
+        }
+        Commands::Vault(args) => {
+            let config = Config::load(config_path)?;
+            commands::vault::run(args, &config)
+        }
+        Commands::Config(args) => commands::config::run(args, config_path),
         Commands::Doctor(args) => {
             commands::doctor::run(commands::doctor::DoctorArgs { fix: args.fix })
         }

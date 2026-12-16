@@ -6,11 +6,15 @@ use crate::db::{PgRestore, SqlTransformer, VaultBackup};
 use crate::error::SupamigrateError;
 use crate::functions::secrets::SecretsBackup;
 use crate::functions::{FunctionBackup, FunctionFile, FunctionsClient};
-use crate::storage::StorageClient;
+use crate::storage::client::mime_from_path;
+use crate::storage::{BucketMetadata, StorageBackupMetadata, StorageClient, STORAGE_METADATA_FILE};
+use crate::util::path_to_slash_string;
 use anyhow::Result;
 use console::style;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use tracing::info;
 
 #[derive(serde::Deserialize)]
@@ -32,11 +36,15 @@ struct BackupMetadata {
     include_vault: bool,
     #[serde(default)]
     vault_count: usize,
+    #[serde(default = "default_compressed")]
     compressed: bool,
 }
 
-pub async fn run(args: RestoreArgs) -> Result<()> {
-    let config = Config::load(None)?;
+fn default_compressed() -> bool {
+    true
+}
+
+pub async fn run(args: RestoreArgs, config: &Config) -> Result<()> {
     let target = config.get_project(&args.to)?;
 
     // Validate backup exists
@@ -136,7 +144,7 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
 
     // Restore to target
     info!("Restoring to target database...");
-    let restore = PgRestore::new(target.db_url());
+    let restore = PgRestore::new(target.database_target());
     restore.restore_from_string(&transformed)?;
 
     println!("{} Database restore complete!", style("✓").green());
@@ -152,40 +160,45 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
         let storage = StorageClient::new(target.api_url(), service_key.clone());
         let storage_dir = args.from.join("storage");
 
-        if storage_dir.exists() {
-            let stats = restore_storage(&storage, &storage_dir).await?;
-            println!("{} Storage restore complete: {}", style("✓").green(), stats);
-        } else {
-            println!("{} No storage backup found, skipping", style("⚠️").yellow());
+        if !storage_dir.is_dir() {
+            return Err(SupamigrateError::InvalidBackup(format!(
+                "Storage backup directory not found: {}",
+                storage_dir.display()
+            ))
+            .into());
         }
+
+        let stats = restore_storage(&storage, &storage_dir).await?;
+        println!("{} Storage restore complete: {}", style("✓").green(), stats);
     }
 
     // Edge Functions restore
     if args.include_functions && metadata.include_functions {
         println!("\n{} Restoring edge functions...", style("⚡").bold());
 
-        let service_key = target.service_key.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("Target project requires service_key for edge functions restore")
+        let access_token = target.access_token.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("Target project requires access_token for edge functions restore")
         })?;
 
         let functions_client =
-            FunctionsClient::new(target.project_ref.clone(), service_key.clone());
+            FunctionsClient::new(target.project_ref.clone(), access_token.clone());
 
         let functions_dir = args.from.join("functions");
 
-        if functions_dir.exists() {
-            let stats = restore_functions(&functions_client, &functions_dir).await?;
-            println!(
-                "{} Edge functions restore complete: {}",
-                style("✓").green(),
-                stats
-            );
-        } else {
-            println!(
-                "{} No functions backup found, skipping",
-                style("⚠️").yellow()
-            );
+        if !functions_dir.is_dir() {
+            return Err(SupamigrateError::InvalidBackup(format!(
+                "Functions backup directory not found: {}",
+                functions_dir.display()
+            ))
+            .into());
         }
+
+        let stats = restore_functions(&functions_client, &functions_dir).await?;
+        println!(
+            "{} Edge functions restore complete: {}",
+            style("✓").green(),
+            stats
+        );
     }
 
     // Secrets restore
@@ -194,32 +207,35 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
 
         let secrets_file = args.from.join("secrets.json");
 
-        if secrets_file.exists() {
-            let secrets_content = fs::read_to_string(&secrets_file)?;
-            let secrets_backup: SecretsBackup = serde_json::from_str(&secrets_content)?;
+        if !secrets_file.exists() {
+            return Err(SupamigrateError::InvalidBackup(format!(
+                "Secrets backup not found: {}",
+                secrets_file.display()
+            ))
+            .into());
+        }
 
-            if secrets_backup.secrets.is_empty() {
-                println!("{} No secrets in backup, skipping", style("ℹ").blue());
-            } else {
-                let count =
-                    restore_secrets(&secrets_backup, &args.to, args.secrets_file.as_deref())
-                        .await?;
+        let secrets_content = fs::read_to_string(&secrets_file)?;
+        let secrets_backup: SecretsBackup = serde_json::from_str(&secrets_content)?;
 
-                if count > 0 {
-                    println!(
-                        "{} Secrets restore complete: {} secrets set",
-                        style("✓").green(),
-                        count
-                    );
-                } else {
-                    println!(
-                        "{} No secrets were set (all skipped or empty values)",
-                        style("⚠").yellow()
-                    );
-                }
-            }
+        if secrets_backup.secrets.is_empty() {
+            println!("{} No secrets in backup, skipping", style("ℹ").blue());
         } else {
-            println!("{} No secrets backup found, skipping", style("⚠️").yellow());
+            let count =
+                restore_secrets(&secrets_backup, target, args.secrets_file.as_deref()).await?;
+
+            if count > 0 {
+                println!(
+                    "{} Secrets restore complete: {} secrets set",
+                    style("✓").green(),
+                    count
+                );
+            } else {
+                println!(
+                    "{} No secrets were set (all skipped or empty values)",
+                    style("⚠").yellow()
+                );
+            }
         }
     }
 
@@ -229,29 +245,27 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
 
         let vault_file = args.from.join("vault_secrets.json");
 
-        if vault_file.exists() {
-            let vault_content = fs::read_to_string(&vault_file)?;
-            let vault_backup: VaultBackup = serde_json::from_str(&vault_content)?;
+        if !vault_file.exists() {
+            return Err(SupamigrateError::InvalidBackup(format!(
+                "Vault backup not found: {}",
+                vault_file.display()
+            ))
+            .into());
+        }
 
-            if vault_backup.secrets.is_empty() {
-                println!("{} No vault secrets in backup, skipping", style("ℹ").blue());
-            } else {
-                match restore_vault(&vault_backup, &args.to) {
-                    Ok(count) => {
-                        println!(
-                            "{} Vault restore complete: {} secrets created (skipped {} existing)",
-                            style("✓").green(),
-                            count,
-                            vault_backup.secrets.len() - count
-                        );
-                    }
-                    Err(e) => {
-                        println!("{} Vault restore failed: {}", style("⚠").yellow(), e);
-                    }
-                }
-            }
+        let vault_content = fs::read_to_string(&vault_file)?;
+        let vault_backup: VaultBackup = serde_json::from_str(&vault_content)?;
+
+        if vault_backup.secrets.is_empty() {
+            println!("{} No vault secrets in backup, skipping", style("ℹ").blue());
         } else {
-            println!("{} No vault backup found, skipping", style("⚠️").yellow());
+            let count = restore_vault(&vault_backup, target)?;
+            println!(
+                "{} Vault restore complete: {} secrets created (skipped {} existing)",
+                style("✓").green(),
+                count,
+                vault_backup.secrets.len() - count
+            );
         }
     }
 
@@ -262,126 +276,200 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
 
 async fn restore_functions(
     client: &FunctionsClient,
-    functions_dir: &std::path::Path,
+    functions_dir: &Path,
 ) -> Result<FunctionsRestoreStats> {
     let mut stats = FunctionsRestoreStats::default();
 
-    let entries = fs::read_dir(functions_dir)?;
-    for entry in entries {
+    let mut function_dirs: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(functions_dir)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            let func_dir = entry.path();
-            let metadata_path = func_dir.join("metadata.json");
-
-            if !metadata_path.exists() {
-                continue;
-            }
-
-            // Read function metadata
-            let metadata_content = fs::read_to_string(&metadata_path)?;
-            let metadata: serde_json::Value = serde_json::from_str(&metadata_content)?;
-
-            let slug = metadata["slug"].as_str().unwrap_or_default().to_string();
-            let name = metadata["name"].as_str().unwrap_or(&slug).to_string();
-            let verify_jwt = metadata["verify_jwt"].as_bool().unwrap_or(true);
-            let entrypoint_path = metadata["entrypoint_path"].as_str().map(String::from);
-            let import_map_path = metadata["import_map_path"].as_str().map(String::from);
-
-            // Read function files
-            let mut files = Vec::new();
-            read_function_files(&func_dir, &func_dir, &mut files)?;
-
-            // Filter out metadata.json
-            let files: Vec<FunctionFile> = files
-                .into_iter()
-                .filter(|f| f.name != "metadata.json")
-                .collect();
-
-            if files.is_empty() {
-                continue;
-            }
-
-            let backup = FunctionBackup {
-                slug: slug.clone(),
-                name,
-                verify_jwt,
-                entrypoint_path,
-                import_map_path,
-                files,
-            };
-
-            info!("Deploying function: {}", slug);
-            client.deploy_function(&backup).await?;
-            stats.functions += 1;
+            function_dirs.push(entry.path());
         }
+    }
+    function_dirs.sort();
+
+    for func_dir in function_dirs {
+        let metadata_path = func_dir.join("metadata.json");
+
+        if !metadata_path.exists() {
+            continue;
+        }
+
+        // Read function metadata
+        let metadata_content = fs::read_to_string(&metadata_path)?;
+        let metadata: serde_json::Value = serde_json::from_str(&metadata_content)?;
+
+        let dir_name = func_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let slug = metadata["slug"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map_or_else(|| dir_name.clone(), String::from);
+        let name = metadata["name"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| slug.clone(), String::from);
+        let verify_jwt = metadata["verify_jwt"].as_bool().unwrap_or(true);
+        let entrypoint_path = metadata["entrypoint_path"].as_str().map(String::from);
+        let import_map_path = metadata["import_map_path"].as_str().map(String::from);
+
+        // Read function files (metadata.json is skipped inside the helper)
+        let mut files = Vec::new();
+        read_function_files(&func_dir, &func_dir, &mut files)?;
+
+        if files.is_empty() {
+            println!(
+                "{} Skipping function '{}' with no source files",
+                style("⚠").yellow(),
+                slug
+            );
+            continue;
+        }
+
+        let backup = FunctionBackup {
+            slug: slug.clone(),
+            name,
+            verify_jwt,
+            entrypoint_path,
+            import_map_path,
+            files,
+        };
+
+        info!("Deploying function: {}", slug);
+        client.deploy_function(&backup).await?;
+        stats.functions += 1;
     }
 
     Ok(stats)
 }
 
 fn read_function_files(
-    base_dir: &std::path::Path,
-    current_dir: &std::path::Path,
+    base_dir: &Path,
+    current_dir: &Path,
     files: &mut Vec<FunctionFile>,
 ) -> Result<()> {
+    let metadata_path = base_dir.join("metadata.json");
     for entry in fs::read_dir(current_dir)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
         let path = entry.path();
 
-        if path.is_dir() {
+        if file_type.is_dir() {
             read_function_files(base_dir, &path, files)?;
-        } else if path.is_file() {
-            let relative_path = path
-                .strip_prefix(base_dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .to_string();
-
-            let content = fs::read_to_string(&path)?;
+        } else if file_type.is_file() {
+            if path == metadata_path {
+                continue;
+            }
+            let relative_path = path.strip_prefix(base_dir)?;
+            let relative_path = path_to_slash_string(relative_path);
+            let content = fs::read_to_string(&path).map_err(|error| {
+                anyhow::anyhow!("Failed to read function file '{}': {error}", path.display())
+            })?;
             files.push(FunctionFile {
                 name: relative_path,
                 content,
             });
         }
+        // Symlinks and other special files are ignored (file_type does not follow links).
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(())
+}
+
+fn collect_files_recursive(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_files_recursive(&path, files)?;
+        } else if file_type.is_file() {
+            files.push(path);
+        }
     }
     Ok(())
 }
 
-async fn restore_storage(
-    client: &StorageClient,
-    storage_dir: &std::path::Path,
-) -> Result<RestoreStats> {
-    use tokio::fs;
+async fn restore_storage(client: &StorageClient, storage_dir: &Path) -> Result<RestoreStats> {
+    let metadata_path = storage_dir.join(STORAGE_METADATA_FILE);
+    let bucket_metadata: HashMap<String, BucketMetadata> = if metadata_path.is_file() {
+        let content = fs::read_to_string(&metadata_path)?;
+        let parsed: StorageBackupMetadata = serde_json::from_str(&content)?;
+        parsed
+            .buckets
+            .into_iter()
+            .map(|bucket| (bucket.name.clone(), bucket))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let mut bucket_dirs: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(storage_dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            bucket_dirs.push(entry.path());
+        }
+    }
+    bucket_dirs.sort();
 
     let mut stats = RestoreStats::default();
 
-    let mut entries = fs::read_dir(storage_dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if entry.file_type().await?.is_dir() {
-            let bucket_name = entry.file_name().to_string_lossy().to_string();
+    for bucket_dir in bucket_dirs {
+        let bucket_name = bucket_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if bucket_name.is_empty() {
+            continue;
+        }
 
-            // Create bucket (assume public for now, could store in metadata)
-            client.create_bucket(&bucket_name, false).await?;
-            stats.buckets += 1;
+        let bucket_meta = bucket_metadata.get(&bucket_name);
+        let public = bucket_meta.is_some_and(|bucket| bucket.public);
+        let content_types: HashMap<&str, &str> = bucket_meta
+            .map(|bucket| {
+                bucket
+                    .objects
+                    .iter()
+                    .map(|object| (object.name.as_str(), object.content_type.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
 
-            // Upload files
-            let bucket_dir = entry.path();
-            let mut files = fs::read_dir(&bucket_dir).await?;
+        if let Some(bucket) = bucket_meta {
+            client.ensure_bucket(&bucket_name, bucket.public).await?;
+        } else {
+            // Legacy backups have no visibility metadata: create if missing, otherwise keep as-is.
+            client.create_bucket(&bucket_name, public).await?;
+        }
+        stats.buckets += 1;
 
-            while let Some(file_entry) = files.next_entry().await? {
-                if file_entry.file_type().await?.is_file() {
-                    let file_name = file_entry.file_name().to_string_lossy().to_string();
-                    let data = fs::read(file_entry.path()).await?;
-                    let data_len = data.len();
+        let mut files = Vec::new();
+        collect_files_recursive(&bucket_dir, &mut files)?;
+        files.sort();
 
-                    let content_type = crate::storage::client::mime_from_path(&file_name);
-                    client
-                        .upload(&bucket_name, &file_name, data.into(), content_type)
-                        .await?;
-                    stats.objects += 1;
-                    stats.bytes += data_len;
-                }
+        for file in files {
+            let relative = file.strip_prefix(&bucket_dir)?;
+            let object_name = path_to_slash_string(relative);
+            if object_name.is_empty() {
+                continue;
             }
+
+            let content_type = content_types
+                .get(object_name.as_str())
+                .copied()
+                .unwrap_or_else(|| mime_from_path(&object_name));
+            let data = tokio::fs::read(&file).await?;
+            let data_len = data.len();
+
+            client
+                .upload(&bucket_name, &object_name, data.into(), content_type)
+                .await?;
+            stats.objects += 1;
+            stats.bytes += data_len;
         }
     }
 
@@ -413,5 +501,42 @@ struct FunctionsRestoreStats {
 impl std::fmt::Display for FunctionsRestoreStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} functions deployed", self.functions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_function_files_skips_metadata_and_uses_forward_slashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let func_dir = dir.path().join("functions").join("notify");
+        fs::create_dir_all(func_dir.join("lib")).unwrap();
+        fs::write(func_dir.join("metadata.json"), "{}").unwrap();
+        fs::write(func_dir.join("index.ts"), "export default {}").unwrap();
+        fs::write(func_dir.join("lib").join("helper.ts"), "export {}").unwrap();
+
+        let mut files = Vec::new();
+        read_function_files(&func_dir, &func_dir, &mut files).unwrap();
+        let names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, vec!["index.ts", "lib/helper.ts"]);
+    }
+
+    #[test]
+    fn collect_files_recursive_finds_nested_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().join("bucket");
+        fs::create_dir_all(bucket.join("nested").join("deeper")).unwrap();
+        fs::write(bucket.join("a.txt"), "a").unwrap();
+        fs::write(bucket.join("nested").join("deeper").join("b.txt"), "b").unwrap();
+
+        let mut files = Vec::new();
+        collect_files_recursive(&bucket, &mut files).unwrap();
+        files.sort();
+        assert_eq!(files.len(), 2);
+        assert!(files
+            .iter()
+            .any(|path| path.ends_with(Path::new("nested").join("deeper").join("b.txt"))));
     }
 }

@@ -84,10 +84,13 @@ Or add the project with the CLI:
 
 ```bash
 supamigrate config add --alias production --project-ref your-project-ref \
-  --db-password your-db-password \
   --db-host aws-0-<region>.pooler.supabase.com --db-port 5432 \
   --db-user postgres.your-project-ref
 ```
+
+The database password is prompted without echo. You can also set
+`SUPAMIGRATE_DB_PASSWORD` or pass `--db-password` (not recommended because it
+appears in shell history and process arguments).
 
 Use port `5432` (session mode). Transaction mode on port `6543` does not support
 the session features `pg_dump` and schema restores need.
@@ -124,7 +127,12 @@ compress_backups = true
 > - `project_ref`: Your Supabase URL is `https://<project_ref>.supabase.co`
 > - `db_password`: Project Settings → Database → Database password
 > - `service_key`: Project Settings → API → `service_role` key (not anon!)
-> - `access_token`: [Account → Access Tokens](https://supabase.com/dashboard/account/tokens)
+> - `access_token`: [Account → Access Tokens](https://supabase.com/dashboard/account/tokens) — required for edge functions and edge function secrets
+
+> **Managed schemas:** Database dumps exclude Supabase-managed schemas by
+default (`auth`, `storage`, `extensions`, `realtime`, `graphql`, and others).
+Override `[defaults] excluded_schemas` in the config to change this. Passing
+`migrate --exclude-schemas` adds extra schemas to the configured defaults.
 
 ### 2. Migrate Between Projects
 
@@ -132,24 +140,32 @@ compress_backups = true
 # Full migration (production → staging)
 supamigrate migrate --from production --to staging
 
-# Include storage buckets
-supamigrate migrate --from production --to staging --include-storage
+# Include storage buckets and edge functions
+supamigrate migrate --from production --to staging --include-storage --include-functions
 
-# Schema only (no data)
+# Schema only (no data) or data only (no schema)
 supamigrate migrate --from production --to staging --schema-only
+supamigrate migrate --from production --to staging --data-only
+
+# Exclude extra schemas/tables and preview first
+supamigrate migrate --from production --to staging --exclude-schemas audit --exclude-tables logs --dry-run
 ```
 
 ### 3. Backup & Restore
 
 ```bash
-# Backup database
+# Backup database + edge functions (functions require access_token)
 supamigrate backup --project production
 
-# Full backup (database + storage + edge functions + vault secrets)
-supamigrate backup --project production --include-storage --include-functions --include-vault
+# Database-only backup (skip edge functions)
+supamigrate backup --project production --no-functions
 
-# Restore to another project
-supamigrate restore --from ./backup/production_20240115_120000 --to staging
+# Full backup (database + storage + edge functions + vault secrets)
+supamigrate backup --project production --include-storage --include-vault
+
+# Restore to another project (include only the components you need)
+supamigrate restore --from ./backup/production_20240115_120000 --to staging \
+  --include-storage --include-functions --include-secrets --include-vault
 ```
 
 ### 4. Vault Secrets Management
@@ -170,34 +186,40 @@ supamigrate vault copy --from production --to staging
 
 ## What Gets Backed Up
 
-| Component | Included | Flag |
-|-----------|----------|------|
-| Tables, views, indexes | Always | - |
-| Functions & triggers | Always | - |
-| RLS policies | Always | - |
-| Storage buckets & files | Optional | `--include-storage` |
-| Edge Functions (Deno) | Optional | `--include-functions` |
+| Component | Included in backup | Flag |
+|-----------|--------------------|------|
+| Tables, views, indexes, functions, triggers, RLS policies (non-managed schemas) | Always | - |
+| Database compression (gzip) | Config default (`compress_backups = true`) | `--compress` / `--no-compress` |
+| Storage buckets, visibility, files & content types | Optional | `--include-storage` |
+| Edge Functions (Deno) | Default (requires `access_token`) | `--no-functions` to skip |
 | Vault secrets (decrypted) | Optional | `--include-vault` |
-| Edge Function secret names | Optional | `--include-secrets` |
+| Edge Function secret names | Automatic when `access_token` is configured | Restore with `--include-secrets` |
 
-> **Security Note:** Vault secrets are exported with decrypted values. Edge function secret *values* are not accessible via API — only names are backed up.
+> **Security Note:** Vault secrets are exported with decrypted values. Edge function secret *values* are not accessible via API — only names are backed up. Experimental or incomplete vault backups fail the command instead of reporting success. Config and secret files written by supamigrate are owner-readable only (`0600`) on Unix.
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
-| `migrate` | Migrate between Supabase projects |
+| `migrate` | Migrate between Supabase projects (database, optional storage/functions) |
 | `backup` | Backup project to local disk |
 | `restore` | Restore from backup |
 | `storage list` | List storage buckets |
 | `storage sync` | Sync storage between projects |
+| `storage download` | Download storage buckets to a local directory |
+| `storage upload` | Upload a local directory recursively to a bucket |
 | `vault list` | List vault secrets |
 | `vault export` | Export vault secrets (with values) |
 | `vault import` | Import vault secrets |
 | `vault copy` | Copy vault secrets between projects |
 | `secrets list` | List edge function secret names |
+| `secrets export` | Export secret names to an env template |
+| `secrets import` | Import secret values from an env file |
+| `secrets copy` | Copy secrets between projects (prompts for values) |
 | `config init` | Create config file |
+| `config add` | Add a project (prompts for password) |
 | `config list` | List configured projects |
+| `config show` | Show non-secret configuration |
 | `doctor` | Check system dependencies |
 
 Run `supamigrate <command> --help` for details.
@@ -233,7 +255,7 @@ jobs:
           EOF
 
       - name: Backup
-        run: supamigrate backup --project production --include-functions
+        run: supamigrate backup --project production --include-storage
 
       - name: Upload to S3/R2
         run: |
@@ -320,12 +342,19 @@ Searched in order:
 2. `~/.config/supamigrate/config.toml`
 3. `~/.supamigrate.toml`
 
+Use `--config <path>` or `SUPAMIGRATE_CONFIG` to select an explicit file. All
+commands, including `config add`, `config list`, and `config show`, honor it.
+Config files are written with owner-only permissions (`0600`) on Unix.
+
 ### Environment Variables
 
 ```bash
 export SUPAMIGRATE_CONFIG=/path/to/config.toml
 export SUPAMIGRATE_SOURCE=production
 export SUPAMIGRATE_TARGET=staging
+export SUPAMIGRATE_PROJECT=production
+export SUPAMIGRATE_DB_PASSWORD=...   # optional, for config add
+export RUST_LOG=debug               # or use --verbose
 ```
 
 ## Development
@@ -368,7 +397,8 @@ Use GitHub's private vulnerability reporting:
 1. **Never commit** `supamigrate.toml` — it contains credentials
 2. **Verify downloads** using SHA256SUMS.txt
 3. **Use GitHub Secrets** in CI/CD pipelines in full scale. No manual VPS `.env` modifications or local `.toml` executions against production environments are allowed. The pipeline is the single source of truth.
-4. **Rotate credentials** regularly
+4. **Avoid credentials in argv** — omit `config add --db-password` to be prompted, and use `SUPAMIGRATE_DB_PASSWORD` in automation
+5. **Rotate credentials** regularly
 
 ## Contributing
 

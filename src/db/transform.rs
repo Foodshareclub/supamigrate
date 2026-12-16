@@ -6,52 +6,28 @@ pub struct SqlTransformer;
 impl SqlTransformer {
     /// Apply all Supabase-specific transformations to SQL dump
     pub fn transform(sql: &str) -> String {
-        let mut result = sql.to_string();
+        let mut result = String::with_capacity(sql.len());
 
-        // Comment out auth schema operations (managed by Supabase)
-        result = Self::comment_line(&result, "DROP SCHEMA IF EXISTS \"auth\";");
-        result = Self::comment_line(&result, "CREATE SCHEMA \"auth\";");
+        for line in sql.lines() {
+            let trimmed = line.trim();
+            let comment_out = matches!(
+                trimmed,
+                "DROP SCHEMA IF EXISTS \"auth\";"
+                    | "CREATE SCHEMA \"auth\";"
+                    | "DROP SCHEMA IF EXISTS \"storage\";"
+                    | "CREATE SCHEMA \"storage\";"
+            ) || trimmed
+                .starts_with("ALTER DEFAULT PRIVILEGES FOR ROLE \"supabase_admin\"");
 
-        // Comment out storage schema operations (managed by Supabase)
-        result = Self::comment_line(&result, "DROP SCHEMA IF EXISTS \"storage\";");
-        result = Self::comment_line(&result, "CREATE SCHEMA \"storage\";");
-
-        // Comment out supabase_admin default privileges
-        result = Self::comment_lines_starting_with(
-            &result,
-            "ALTER DEFAULT PRIVILEGES FOR ROLE \"supabase_admin\"",
-        );
+            if comment_out {
+                result.push_str("-- ");
+            }
+            result.push_str(line);
+            result.push('\n');
+        }
 
         debug!("Applied SQL transformations for Supabase compatibility");
         result
-    }
-
-    /// Comment out a specific line
-    fn comment_line(sql: &str, target: &str) -> String {
-        sql.lines()
-            .map(|line| {
-                if line.trim() == target {
-                    format!("-- {}", line)
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// Comment out all lines starting with a pattern
-    fn comment_lines_starting_with(sql: &str, pattern: &str) -> String {
-        sql.lines()
-            .map(|line| {
-                if line.trim().starts_with(pattern) {
-                    format!("-- {}", line)
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 }
 
@@ -91,5 +67,14 @@ ALTER DEFAULT PRIVILEGES FOR ROLE "supabase_admin" IN SCHEMA "public" GRANT ALL 
 "#;
         let result = SqlTransformer::transform(input);
         assert!(result.contains("-- ALTER DEFAULT PRIVILEGES FOR ROLE \"supabase_admin\""));
+    }
+
+    #[test]
+    fn test_preserves_non_schema_statements_and_trailing_newline() {
+        let input =
+            "SELECT 'DROP SCHEMA IF EXISTS \"auth\";';\nCREATE TABLE public.items (id int);";
+        let result = SqlTransformer::transform(input);
+        assert!(result.contains("SELECT 'DROP SCHEMA IF EXISTS \"auth\";';"));
+        assert!(result.ends_with('\n'));
     }
 }

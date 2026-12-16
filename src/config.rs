@@ -1,7 +1,9 @@
 use crate::error::{Result, SupamigrateError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
+use std::process::Command;
 
 const DEFAULT_CONFIG_PATHS: &[&str] = &[
     "./supamigrate.toml",
@@ -46,13 +48,13 @@ pub struct ProjectConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
 
-    /// Personal access token (required for secrets operations)
+    /// Personal access token (required for edge functions and secrets operations)
     /// Generate at: <https://supabase.com/dashboard/account/tokens>
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DefaultsConfig {
     /// Default number of parallel storage transfers
     #[serde(default = "default_parallel")]
@@ -65,6 +67,16 @@ pub struct DefaultsConfig {
     /// Compress backups by default
     #[serde(default = "default_compress")]
     pub compress_backups: bool,
+}
+
+impl Default for DefaultsConfig {
+    fn default() -> Self {
+        Self {
+            parallel_transfers: default_parallel(),
+            excluded_schemas: default_excluded_schemas(),
+            compress_backups: default_compress(),
+        }
+    }
 }
 
 fn default_parallel() -> usize {
@@ -87,9 +99,59 @@ fn default_excluded_schemas() -> Vec<String> {
         "realtime".to_string(),
         "supabase_functions".to_string(),
         "storage".to_string(),
+        "auth".to_string(),
         "pg_*".to_string(),
         "information_schema".to_string(),
     ]
+}
+
+/// Connection parameters for psql/pg_dump. The password is only passed through
+/// the `PGPASSWORD` environment variable, never through argv or logs.
+#[derive(Clone)]
+pub struct DatabaseTarget {
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    database: String,
+}
+
+impl DatabaseTarget {
+    /// Apply connection settings to a psql or pg_dump command.
+    pub fn configure(&self, cmd: &mut Command) {
+        cmd.env("PGPASSWORD", &self.password)
+            .env("PGAPPNAME", "supamigrate")
+            .env("PGCONNECT_TIMEOUT", "15")
+            .arg("--host")
+            .arg(&self.host)
+            .arg("--port")
+            .arg(self.port.to_string())
+            .arg("--username")
+            .arg(&self.user)
+            .arg("--dbname")
+            .arg(&self.database)
+            .arg("--no-password");
+    }
+
+    /// Safe description for logs. Never includes the password.
+    pub fn description(&self) -> String {
+        format!(
+            "{}@{}/{}:{}",
+            self.user, self.database, self.host, self.port
+        )
+    }
+}
+
+impl fmt::Debug for DatabaseTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseTarget")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("database", &self.database)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Config {
@@ -113,15 +175,44 @@ impl Config {
     }
 
     fn load_from_path(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        let config: Config = toml::from_str(&content)?;
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            SupamigrateError::Config(format!(
+                "Failed to read config file '{}': {}",
+                path.display(),
+                e
+            ))
+        })?;
+        let config: Config = toml::from_str(&content).map_err(|e| {
+            SupamigrateError::Config(format!(
+                "Failed to parse config file '{}': {}",
+                path.display(),
+                e
+            ))
+        })?;
+        config.validate()?;
         Ok(config)
     }
 
-    /// Save config to file
+    fn validate(&self) -> Result<()> {
+        if self.defaults.parallel_transfers == 0 {
+            return Err(SupamigrateError::Config(
+                "defaults.parallel_transfers must be at least 1".to_string(),
+            ));
+        }
+        for (alias, project) in &self.projects {
+            if project.project_ref.trim().is_empty() {
+                return Err(SupamigrateError::Config(format!(
+                    "projects.{alias}.project_ref cannot be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Save config to file with owner-only permissions.
     pub fn save(&self, path: &Path) -> Result<()> {
         let content = toml::to_string_pretty(self)?;
-        std::fs::write(path, content)?;
+        crate::util::write_private_file(path, content)?;
         Ok(())
     }
 
@@ -148,49 +239,40 @@ impl Config {
     }
 }
 
-/// Percent-encode a PostgreSQL URI userinfo component (RFC 3986 unreserved set).
-fn encode_userinfo(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
-}
-
 impl ProjectConfig {
-    /// Get the database connection URL
+    /// Build database connection parameters from this project.
     ///
     /// The default host is the IPv6-only direct Supabase host. Set `db_host`,
     /// `db_port`, and `db_user` to use the Supavisor session pooler on
     /// IPv4-only networks (for example, host `aws-0-<region>.pooler.supabase.com`,
     /// port 5432, user `postgres.<project_ref>`).
-    pub fn db_url(&self) -> String {
+    pub fn database_target(&self) -> DatabaseTarget {
         let host = self
             .db_host
             .clone()
             .unwrap_or_else(|| format!("db.{}.supabase.co", self.project_ref));
         let port = self.db_port.unwrap_or(5432);
-        let user = self.db_user.as_deref().unwrap_or("postgres");
+        let user = self
+            .db_user
+            .clone()
+            .unwrap_or_else(|| "postgres".to_string());
 
-        format!(
-            "postgres://{}:{}@{}:{}/postgres",
-            encode_userinfo(user),
-            encode_userinfo(&self.db_password),
+        DatabaseTarget {
             host,
-            port
-        )
+            port,
+            user,
+            password: self.db_password.clone(),
+            database: "postgres".to_string(),
+        }
     }
 
-    /// Get the Supabase API URL
+    /// Get the Supabase API URL (without a trailing slash)
     pub fn api_url(&self) -> String {
         self.api_url
             .clone()
             .unwrap_or_else(|| format!("https://{}.supabase.co", self.project_ref))
+            .trim_end_matches('/')
+            .to_string()
     }
 
     /// Check if storage operations are available
@@ -198,7 +280,7 @@ impl ProjectConfig {
         self.service_key.is_some()
     }
 
-    /// Check if secrets operations are available
+    /// Check if secrets/edge function operations are available
     pub fn has_secrets_access(&self) -> bool {
         self.access_token.is_some()
     }
@@ -218,7 +300,7 @@ db_password = "your-db-password"
 # db_port = 5432
 # db_user = "postgres.your-prod-project-ref"
 service_key = "your-service-role-key"  # Optional, needed for storage
-access_token = "sbp_xxx"  # Optional, needed for secrets (https://supabase.com/dashboard/account/tokens)
+access_token = "sbp_xxx"  # Optional, needed for edge functions and secrets (https://supabase.com/dashboard/account/tokens)
 
 [projects.staging]
 project_ref = "your-staging-project-ref"
@@ -230,6 +312,7 @@ access_token = "sbp_xxx"
 [defaults]
 parallel_transfers = 4
 compress_backups = true
+# Supabase-managed schemas are excluded from database dumps by default.
 excluded_schemas = [
     "extensions",
     "graphql",
@@ -241,6 +324,7 @@ excluded_schemas = [
     "realtime",
     "supabase_functions",
     "storage",
+    "auth",
     "pg_*",
     "information_schema"
 ]
@@ -266,33 +350,121 @@ mod tests {
     }
 
     #[test]
-    fn db_url_uses_direct_host_and_postgres_user_by_default() {
-        assert_eq!(
-            project().db_url(),
-            "postgres://postgres:secret@db.abcdefghijklmnop.supabase.co:5432/postgres"
-        );
+    fn database_target_uses_direct_host_and_postgres_user_by_default() {
+        let target = project().database_target();
+        assert_eq!(target.host, "db.abcdefghijklmnop.supabase.co");
+        assert_eq!(target.port, 5432);
+        assert_eq!(target.user, "postgres");
+        assert_eq!(target.password, "secret");
+        assert_eq!(target.database, "postgres");
     }
 
     #[test]
-    fn db_url_supports_supabase_session_pooler() {
+    fn database_target_supports_supabase_session_pooler() {
         let mut p = project();
         p.db_host = Some("aws-0-eu-central-1.pooler.supabase.com".to_string());
         p.db_port = Some(5432);
         p.db_user = Some("postgres.abcdefghijklmnop".to_string());
-        assert_eq!(
-            p.db_url(),
-            "postgres://postgres.abcdefghijklmnop:secret@aws-0-eu-central-1.pooler.supabase.com:5432/postgres"
-        );
+        let target = p.database_target();
+        assert_eq!(target.host, "aws-0-eu-central-1.pooler.supabase.com");
+        assert_eq!(target.port, 5432);
+        assert_eq!(target.user, "postgres.abcdefghijklmnop");
     }
 
     #[test]
-    fn db_url_encodes_reserved_characters_in_credentials() {
+    fn database_target_keeps_credentials_out_of_argv() {
         let mut p = project();
         p.db_user = Some("user@example".to_string());
-        p.db_password = "p@ss:w/rd".to_string();
-        assert_eq!(
-            p.db_url(),
-            "postgres://user%40example:p%40ss%3Aw%2Frd@db.abcdefghijklmnop.supabase.co:5432/postgres"
-        );
+        p.db_password = "p@ss:w/rd with spaces".to_string();
+        let target = p.database_target();
+        let mut command = Command::new("psql");
+        target.configure(&mut command);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("p@ss") || a.contains("secret")));
+        assert!(args.contains(&"user@example".to_string()));
+        assert!(args.contains(&"--no-password".to_string()));
+        assert!(command.get_envs().any(|(key, value)| {
+            key.to_str() == Some("PGPASSWORD")
+                && value.and_then(|v| v.to_str()) == Some("p@ss:w/rd with spaces")
+        }));
+        assert!(!format!("{target:?}").contains("p@ss"));
+    }
+
+    #[test]
+    fn defaults_are_valid_without_defaults_section() {
+        let defaults = DefaultsConfig::default();
+        assert_eq!(defaults.parallel_transfers, 4);
+        assert!(defaults.compress_backups);
+        assert!(defaults.excluded_schemas.contains(&"auth".to_string()));
+        assert!(defaults.excluded_schemas.contains(&"storage".to_string()));
+    }
+
+    #[test]
+    fn serde_defaults_fill_missing_defaults_fields() {
+        let config: Config = toml::from_str(
+            r"
+            [defaults]
+            parallel_transfers = 7
+            ",
+        )
+        .unwrap();
+        assert_eq!(config.defaults.parallel_transfers, 7);
+        assert!(config.defaults.compress_backups);
+        assert!(config
+            .defaults
+            .excluded_schemas
+            .contains(&"auth".to_string()));
+    }
+
+    #[test]
+    fn load_reads_explicit_path_and_rejects_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.toml");
+        std::fs::write(
+            &path,
+            r#"
+            [projects.prod]
+            project_ref = "abc"
+            db_password = "pw"
+            "#,
+        )
+        .unwrap();
+        let config = Config::load(Some(&path)).unwrap();
+        assert_eq!(config.get_project("prod").unwrap().project_ref, "abc");
+        assert_eq!(config.get_project("abc").unwrap().project_ref, "abc");
+
+        let invalid = dir.path().join("invalid.toml");
+        std::fs::write(&invalid, "[defaults]\nparallel_transfers = 0\n").unwrap();
+        assert!(Config::load(Some(&invalid)).is_err());
+        assert!(Config::load(Some(&dir.path().join("missing.toml"))).is_err());
+    }
+
+    #[test]
+    fn save_writes_private_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("config.toml");
+        let mut config = Config::default();
+        config.add_project("prod".to_string(), project());
+        config.save(&path).unwrap();
+        let loaded = Config::load(Some(&path)).unwrap();
+        assert_eq!(loaded.get_project("prod").unwrap().db_password, "secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn api_url_trims_trailing_slashes() {
+        let mut p = project();
+        p.api_url = Some("https://api.example.com/".to_string());
+        assert_eq!(p.api_url(), "https://api.example.com");
     }
 }
