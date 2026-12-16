@@ -177,6 +177,16 @@ prerequisites, and local backup files before they prompt or change target
 data. Use `--dry-run` to run the validation and show the plan without making
 changes.
 
+Backups write into a private temporary directory and move into place only after
+all requested components succeed. If the command returns an error, it removes
+the temporary directory and leaves no partial backup directory. If the process
+is killed, a hidden temporary directory can remain. `backup --dry-run` validates
+local configuration and credentials without connecting to the database;
+`restore --dry-run` validates the local backup without connecting to the target
+database. `--include-vault` fails when the Vault extension is not enabled.
+Restore validates storage bucket names, object paths, and file readability
+before it starts the database restore.
+
 ### 4. Vault Secrets Management
 
 ```bash
@@ -204,7 +214,10 @@ supamigrate vault copy --from production --to staging
 | Vault secrets (decrypted) | Optional | `--include-vault` |
 | Edge Function secret names | Automatic when `access_token` is configured | Restore with `--include-secrets` |
 
-> **Security Note:** Vault secrets are exported with decrypted values. Edge function secret *values* are not accessible via API — only names are backed up. Experimental or incomplete vault backups fail the command instead of reporting success. Config and secret files written by supamigrate are owner-readable only (`0600`) on Unix.
+> **Security Note:** Vault secrets are exported with decrypted values. Edge function secret *values* are not accessible via API — only names are backed up. Experimental or incomplete vault backups fail the command instead of reporting success. Config, metadata, and secret files written by supamigrate are owner-readable only (`0600`) on Unix. Sensitive files are replaced atomically, and backup staging/final directories use owner-only permissions (`0700`).
+
+Optional `service_key` and `access_token` values are trimmed when used. If
+they contain only whitespace, supamigrate treats them as not configured.
 
 ## Commands
 
@@ -232,6 +245,9 @@ supamigrate vault copy --from production --to staging
 | `doctor` | Check system dependencies |
 
 Run `supamigrate <command> --help` for details.
+
+`storage sync`, `secrets copy`, and `vault copy` reject operations where the
+source and target resolve to the same project reference (case-insensitive).
 
 ## CI/CD Integration
 

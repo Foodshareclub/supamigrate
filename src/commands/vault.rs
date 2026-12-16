@@ -1,4 +1,5 @@
 use crate::cli::{VaultArgs, VaultCommands};
+use crate::commands::ensure_distinct_projects;
 use crate::config::{Config, ProjectConfig};
 use crate::db::{VaultBackup, VaultClient};
 use crate::util::write_private_file;
@@ -172,6 +173,7 @@ fn import_secrets(project_name: &str, file: &Path, config: &Config) -> Result<()
 fn copy_secrets(from_name: &str, to_name: &str, config: &Config) -> Result<()> {
     let source = config.get_project(from_name)?;
     let target = config.get_project(to_name)?;
+    ensure_distinct_projects(source, target)?;
 
     let source_client = VaultClient::new(source.database_target());
     let target_client = VaultClient::new(target.database_target());
@@ -264,4 +266,31 @@ pub fn restore_vault(backup: &VaultBackup, target: &ProjectConfig) -> Result<usi
     }
 
     Ok(client.restore(backup)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(project_ref: &str) -> ProjectConfig {
+        ProjectConfig {
+            project_ref: project_ref.to_string(),
+            db_password: "secret".to_string(),
+            service_key: None,
+            db_host: None,
+            db_port: None,
+            db_user: None,
+            api_url: None,
+            access_token: None,
+        }
+    }
+
+    #[test]
+    fn copy_rejects_same_project_before_database_queries() {
+        let mut config = Config::default();
+        config.add_project("source".to_string(), project("same-ref"));
+        config.add_project("target".to_string(), project("Same-Ref"));
+        let error = copy_secrets("source", "target", &config).unwrap_err();
+        assert!(error.to_string().contains("different projects"));
+    }
 }

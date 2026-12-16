@@ -1,4 +1,5 @@
 use crate::cli::MigrateArgs;
+use crate::commands::ensure_distinct_projects;
 use crate::config::{Config, ProjectConfig};
 use crate::db::{PgDump, PgRestore, SqlTransformer};
 use crate::functions::FunctionsClient;
@@ -94,17 +95,17 @@ pub async fn run(args: MigrateArgs, config: &Config) -> Result<()> {
             style("⚡").bold()
         );
 
-        let source_token = source.access_token.as_ref().ok_or_else(|| {
+        let source_token = source.access_token_value().ok_or_else(|| {
             anyhow::anyhow!("Source project requires access_token for edge functions migration")
         })?;
-        let target_token = target.access_token.as_ref().ok_or_else(|| {
+        let target_token = target.access_token_value().ok_or_else(|| {
             anyhow::anyhow!("Target project requires access_token for edge functions migration")
         })?;
 
         let source_functions =
-            FunctionsClient::new(source.project_ref.clone(), source_token.clone());
+            FunctionsClient::new(source.project_ref.clone(), source_token.to_string());
         let target_functions =
-            FunctionsClient::new(target.project_ref.clone(), target_token.clone());
+            FunctionsClient::new(target.project_ref.clone(), target_token.to_string());
 
         let backups = source_functions.backup_all().await?;
         let mut migrated = 0;
@@ -125,15 +126,15 @@ pub async fn run(args: MigrateArgs, config: &Config) -> Result<()> {
     if args.include_storage {
         println!("\n{} Starting storage migration...", style("📦").bold());
 
-        let source_key = source.service_key.as_ref().ok_or_else(|| {
+        let source_key = source.service_key_value().ok_or_else(|| {
             anyhow::anyhow!("Source project requires service_key for storage migration")
         })?;
-        let target_key = target.service_key.as_ref().ok_or_else(|| {
+        let target_key = target.service_key_value().ok_or_else(|| {
             anyhow::anyhow!("Target project requires service_key for storage migration")
         })?;
 
-        let source_storage = StorageClient::new(source.api_url(), source_key.clone());
-        let target_storage = StorageClient::new(target.api_url(), target_key.clone());
+        let source_storage = StorageClient::new(source.api_url(), source_key.to_string());
+        let target_storage = StorageClient::new(target.api_url(), target_key.to_string());
 
         let transfer = StorageTransfer::new(source_storage)
             .with_target(target_storage)
@@ -165,16 +166,7 @@ fn validate_migration_plan(
     source: &ProjectConfig,
     target: &ProjectConfig,
 ) -> Result<()> {
-    if source
-        .project_ref
-        .trim()
-        .eq_ignore_ascii_case(target.project_ref.trim())
-    {
-        bail!(
-            "Source and target must be different projects (both use '{}')",
-            source.project_ref
-        );
-    }
+    ensure_distinct_projects(source, target)?;
     if args.include_functions {
         if !source.has_access_token() {
             bail!("Source project requires access_token for edge functions migration");

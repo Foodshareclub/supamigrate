@@ -1,3 +1,4 @@
+use crate::backup_metadata::BackupMetadata;
 use crate::cli::RestoreArgs;
 use crate::commands::secrets::restore_secrets;
 use crate::commands::vault::restore_vault;
@@ -6,43 +7,14 @@ use crate::db::{PgRestore, SqlTransformer, VaultBackup, VaultClient};
 use crate::error::SupamigrateError;
 use crate::functions::secrets::{parse_env_file, Secret, SecretsBackup};
 use crate::functions::{validate_slug, FunctionBackup, FunctionFile, FunctionsClient};
-use crate::storage::client::mime_from_path;
-use crate::storage::{BucketMetadata, StorageBackupMetadata, StorageClient, STORAGE_METADATA_FILE};
+use crate::storage::{prepare_storage_restore, restore_storage, StorageClient, StorageRestorePlan};
 use crate::util::{path_to_slash_string, safe_relative_path};
 use anyhow::{bail, Result};
 use console::style;
-use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use tracing::info;
-
-#[derive(serde::Deserialize, serde::Serialize)]
-struct BackupMetadata {
-    #[allow(dead_code)]
-    project_ref: String,
-    #[allow(dead_code)]
-    timestamp: String,
-    #[allow(dead_code)]
-    schema_only: bool,
-    include_storage: bool,
-    #[serde(default)]
-    include_functions: bool,
-    #[serde(default)]
-    include_secrets: bool,
-    #[serde(default)]
-    secrets_count: usize,
-    #[serde(default)]
-    include_vault: bool,
-    #[serde(default)]
-    vault_count: usize,
-    #[serde(default = "default_compressed")]
-    compressed: bool,
-}
-
-fn default_compressed() -> bool {
-    true
-}
 
 pub async fn run(args: RestoreArgs, config: &Config) -> Result<()> {
     let target = config.get_project(&args.to)?;
@@ -147,16 +119,15 @@ pub async fn run(args: RestoreArgs, config: &Config) -> Result<()> {
     println!("{} Database restore complete!", style("✓").green());
 
     // Storage restore
-    if let Some(bucket_metadata) = plan.storage_metadata.as_ref() {
+    if let Some(storage_plan) = plan.storage.as_ref() {
         println!("\n{} Restoring storage...", style("📦").bold());
 
-        let service_key = target.service_key.as_deref().ok_or_else(|| {
+        let service_key = target.service_key_value().ok_or_else(|| {
             anyhow::anyhow!("Target project requires service_key for storage restore")
         })?;
 
         let storage = StorageClient::new(target.api_url(), service_key.to_string());
-        let storage_dir = args.from.join("storage");
-        let stats = restore_storage(&storage, &storage_dir, bucket_metadata).await?;
+        let stats = restore_storage(&storage, storage_plan).await?;
         println!("{} Storage restore complete: {}", style("✓").green(), stats);
     }
 
@@ -164,7 +135,7 @@ pub async fn run(args: RestoreArgs, config: &Config) -> Result<()> {
     if let Some(function_backups) = plan.functions.as_deref() {
         println!("\n{} Restoring edge functions...", style("⚡").bold());
 
-        let access_token = target.access_token.as_deref().ok_or_else(|| {
+        let access_token = target.access_token_value().ok_or_else(|| {
             anyhow::anyhow!("Target project requires access_token for edge functions restore")
         })?;
 
@@ -236,7 +207,7 @@ fn database_dump_path(backup_dir: &Path, compressed: bool) -> PathBuf {
 #[derive(Debug)]
 struct RestorePlan {
     sql: String,
-    storage_metadata: Option<HashMap<String, BucketMetadata>>,
+    storage: Option<StorageRestorePlan>,
     functions: Option<Vec<FunctionBackup>>,
     secrets: Option<SecretsBackup>,
     secret_values: Option<Vec<Secret>>,
@@ -296,7 +267,7 @@ fn prepare_restore_plan(
         .into());
     }
 
-    let storage_metadata = if args.include_storage && metadata.include_storage {
+    let storage = if args.include_storage && metadata.include_storage {
         if !target.has_service_key() {
             bail!("Target project requires service_key for storage restore");
         }
@@ -308,25 +279,7 @@ fn prepare_restore_plan(
             ))
             .into());
         }
-        let metadata_path = storage_dir.join(STORAGE_METADATA_FILE);
-        let buckets = if metadata_path.is_file() {
-            let content = fs::read_to_string(&metadata_path)?;
-            let parsed: StorageBackupMetadata =
-                serde_json::from_str(&content).map_err(|error| {
-                    SupamigrateError::InvalidBackup(format!(
-                        "Invalid storage metadata '{}': {error}",
-                        metadata_path.display()
-                    ))
-                })?;
-            parsed
-                .buckets
-                .into_iter()
-                .map(|bucket| (bucket.name.clone(), bucket))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        Some(buckets)
+        Some(prepare_storage_restore(&storage_dir)?)
     } else {
         None
     };
@@ -404,7 +357,7 @@ fn prepare_restore_plan(
 
     Ok(RestorePlan {
         sql,
-        storage_metadata,
+        storage,
         functions,
         secrets,
         secret_values,
@@ -536,111 +489,6 @@ fn read_function_files(
     Ok(())
 }
 
-fn collect_files_recursive(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_files_recursive(&path, files)?;
-        } else if file_type.is_file() {
-            files.push(path);
-        }
-    }
-    Ok(())
-}
-
-async fn restore_storage(
-    client: &StorageClient,
-    storage_dir: &Path,
-    bucket_metadata: &HashMap<String, BucketMetadata>,
-) -> Result<RestoreStats> {
-    let mut bucket_dirs: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(storage_dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            bucket_dirs.push(entry.path());
-        }
-    }
-    bucket_dirs.sort();
-
-    let mut stats = RestoreStats::default();
-
-    for bucket_dir in bucket_dirs {
-        let bucket_name = bucket_dir
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if bucket_name.is_empty() {
-            continue;
-        }
-
-        let bucket_meta = bucket_metadata.get(&bucket_name);
-        let public = bucket_meta.is_some_and(|bucket| bucket.public);
-        let content_types: HashMap<&str, &str> = bucket_meta
-            .map(|bucket| {
-                bucket
-                    .objects
-                    .iter()
-                    .map(|object| (object.name.as_str(), object.content_type.as_str()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if let Some(bucket) = bucket_meta {
-            client.ensure_bucket(&bucket_name, bucket.public).await?;
-        } else {
-            // Legacy backups have no visibility metadata: create if missing, otherwise keep as-is.
-            client.create_bucket(&bucket_name, public).await?;
-        }
-        stats.buckets += 1;
-
-        let mut files = Vec::new();
-        collect_files_recursive(&bucket_dir, &mut files)?;
-        files.sort();
-
-        for file in files {
-            let relative = file.strip_prefix(&bucket_dir)?;
-            let object_name = path_to_slash_string(relative);
-            if object_name.is_empty() {
-                continue;
-            }
-
-            let content_type = content_types
-                .get(object_name.as_str())
-                .copied()
-                .unwrap_or_else(|| mime_from_path(&object_name));
-            let data = tokio::fs::read(&file).await?;
-            let data_len = data.len();
-
-            client
-                .upload(&bucket_name, &object_name, data.into(), content_type)
-                .await?;
-            stats.objects += 1;
-            stats.bytes += data_len;
-        }
-    }
-
-    Ok(stats)
-}
-
-#[derive(Default)]
-struct RestoreStats {
-    buckets: usize,
-    objects: usize,
-    bytes: usize,
-}
-
-impl std::fmt::Display for RestoreStats {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} buckets, {} objects restored",
-            self.buckets, self.objects
-        )
-    }
-}
-
 #[derive(Default)]
 struct FunctionsRestoreStats {
     functions: usize,
@@ -655,6 +503,7 @@ impl std::fmt::Display for FunctionsRestoreStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::STORAGE_METADATA_FILE;
 
     #[test]
     fn read_function_files_skips_metadata_and_uses_forward_slashes() {
@@ -875,6 +724,43 @@ mod tests {
         assert!(prepare_restore_plan(&args, &metadata, &target).is_ok());
     }
 
+    #[test]
+    fn preflight_prepares_storage_buckets_and_content_types() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("database.sql"), "-- dump\n").unwrap();
+        let metadata = backup_metadata(true, false, false, false);
+        write_metadata(dir.path(), &metadata);
+        let storage_dir = dir.path().join("storage");
+        let object_dir = storage_dir.join("avatars").join("folder");
+        fs::create_dir_all(&object_dir).unwrap();
+        fs::write(object_dir.join("photo.jpg"), "data").unwrap();
+        fs::write(
+            storage_dir.join(STORAGE_METADATA_FILE),
+            r#"{"buckets":[{"name":"avatars","public":true,"objects":[{"name":"folder/photo.jpg","content_type":"image/png"}]}]}"#,
+        )
+        .unwrap();
+        let target = project(Some("token"), Some("service-key"));
+        let args = restore_args(dir.path(), true, false, false, false, true);
+        let plan = prepare_restore_plan(&args, &metadata, &target).unwrap();
+        let storage = plan.storage.as_ref().unwrap();
+        assert_eq!(storage.buckets.len(), 1);
+        let bucket = &storage.buckets[0];
+        assert_eq!(bucket.name, "avatars");
+        assert!(bucket.public);
+        assert!(bucket.metadata_present);
+        assert_eq!(bucket.objects.len(), 1);
+        assert_eq!(bucket.objects[0].name, "folder/photo.jpg");
+        assert_eq!(bucket.objects[0].content_type, "image/png");
+        assert_eq!(bucket.objects[0].path, object_dir.join("photo.jpg"));
+
+        fs::remove_file(storage_dir.join(STORAGE_METADATA_FILE)).unwrap();
+        let plan = prepare_restore_plan(&args, &metadata, &target).unwrap();
+        let bucket = &plan.storage.as_ref().unwrap().buckets[0];
+        assert!(!bucket.public);
+        assert!(!bucket.metadata_present);
+        assert_eq!(bucket.objects[0].content_type, "image/jpeg");
+    }
+
     #[tokio::test]
     async fn dry_run_validates_without_connecting_to_the_target_database() {
         let dir = tempfile::tempdir().unwrap();
@@ -893,19 +779,21 @@ mod tests {
     }
 
     #[test]
-    fn collect_files_recursive_finds_nested_files() {
+    fn preflight_rejects_corrupt_storage_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        let bucket = dir.path().join("bucket");
-        fs::create_dir_all(bucket.join("nested").join("deeper")).unwrap();
-        fs::write(bucket.join("a.txt"), "a").unwrap();
-        fs::write(bucket.join("nested").join("deeper").join("b.txt"), "b").unwrap();
-
-        let mut files = Vec::new();
-        collect_files_recursive(&bucket, &mut files).unwrap();
-        files.sort();
-        assert_eq!(files.len(), 2);
-        assert!(files
-            .iter()
-            .any(|path| path.ends_with(Path::new("nested").join("deeper").join("b.txt"))));
+        fs::write(dir.path().join("database.sql"), "-- dump\n").unwrap();
+        let metadata = backup_metadata(true, false, false, false);
+        write_metadata(dir.path(), &metadata);
+        let storage_dir = dir.path().join("storage");
+        fs::create_dir(&storage_dir).unwrap();
+        fs::write(
+            storage_dir.join(".supamigrate-storage-metadata.json"),
+            "not-json",
+        )
+        .unwrap();
+        let target = project(Some("token"), Some("service-key"));
+        let args = restore_args(dir.path(), true, false, false, false, true);
+        let error = prepare_restore_plan(&args, &metadata, &target).unwrap_err();
+        assert!(error.to_string().contains("Invalid storage metadata"));
     }
 }
