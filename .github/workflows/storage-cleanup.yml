@@ -1,0 +1,44 @@
+name: Storage cleanup
+
+# Keeps GitHub Actions storage under the org's 0.5 GB included quota.
+# Deletes every Actions cache (all caches are rebuildable; one Rust or Bun
+# cache entry is 400-500 MB, more than the whole quota) and artifacts older
+# than three hours. Runs hourly and on demand.
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: storage-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Purge Actions caches and old artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Delete caches and old artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cache_ids="$(gh api --paginate "repos/$REPO/actions/caches?per_page=100" --jq '.actions_caches[].id')"
+          while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            gh api -X DELETE "repos/$REPO/actions/caches/$id" >/dev/null
+          done <<< "$cache_ids"
+          artifact_ids="$(gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" --jq '.artifacts[] | select((.created_at | fromdateiso8601) < (now - 10800)) | .id')"
+          while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            gh api -X DELETE "repos/$REPO/actions/artifacts/$id" >/dev/null
+          done <<< "$artifact_ids"
+          echo "caches deleted: $(printf '%s\n' "$cache_ids" | grep -c . || true)"
+          echo "artifacts deleted: $(printf '%s\n' "$artifact_ids" | grep -c . || true)"

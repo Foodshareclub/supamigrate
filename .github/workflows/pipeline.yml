@@ -126,11 +126,6 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -328,11 +323,6 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: test-${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
       - name: Run tests
         run: cargo test --all-features --target ${{ matrix.target }} -- --nocapture
 
@@ -352,10 +342,6 @@ jobs:
           components: llvm-tools-preview
 
       - uses: taiki-e/install-action@cargo-llvm-cov
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Generate coverage
         run: |
@@ -481,11 +467,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: build-${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release
         run: cargo build --release --locked --target ${{ matrix.target }}
