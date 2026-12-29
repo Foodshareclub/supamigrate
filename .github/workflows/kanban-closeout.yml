@@ -11,6 +11,6 @@ permissions:
 jobs:
   closeout:
     if: github.event.pull_request.merged == true && (contains(github.event.pull_request.title, 't_') || contains(github.event.pull_request.body, 't_'))
-    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-kanban-closeout.yml@6f109785b8cf7b2b384c9470ca44a80b9f7ec4b5 # main
+    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-kanban-closeout.yml@312508d4ed52908084454726de6fc67c07795731 # main
     with:
       use_studio_runner: false
