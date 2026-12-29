@@ -1,7 +1,7 @@
 name: Red-Main AI Triage
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- guarded: no untrusted checkout, metadata-only handoff
     workflows: ["Pipeline"]
     types: [completed]
     branches: [main]
