@@ -15,7 +15,7 @@ jobs:
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.pull_requests[0].number != null
-    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-pr-autofix-handoff.yml@main
+    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-pr-autofix-handoff.yml@c241aa46a9971ba6cb04e9d5fe09f5fcf65948ed # main
     with:
       pr_number: "${{ github.event.workflow_run.pull_requests[0].number }}"
       failure_summary: "${{ github.event.workflow_run.name }} failed"
