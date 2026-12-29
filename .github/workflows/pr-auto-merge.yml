@@ -10,30 +10,7 @@ permissions:
   pull-requests: write
 
 jobs:
-  auto-merge:
-    name: Squash-Merge Clean Tier 1/2 PRs
-    runs-on: [self-hosted, Linux]
-    timeout-minutes: 10
-    steps:
-      - name: Merge CLEAN non-Tier-3 PRs
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          tier3_regex='^(\.github/|Cargo\.lock$|package\.json$|bun\.lock$|migrations/)'
-          prs="$(gh pr list --repo "$REPO" --limit 50 --json number,isDraft,mergeStateStatus --jq '.[] | select(.isDraft == false and .mergeStateStatus == "CLEAN") | .number')"
-          if [ -z "$prs" ]; then
-            echo "No CLEAN PRs to merge."
-            exit 0
-          fi
-
-          for pr in $prs; do
-            files="$(gh pr view "$pr" --repo "$REPO" --json files --jq '.files[].path')"
-            if printf '%s\n' "$files" | grep -qE "$tier3_regex"; then
-              echo "Skipping Tier 3 PR #${pr} (requires human review)."
-              continue
-            fi
-            echo "Auto-merging Tier 1/2 PR #${pr}..."
-            gh pr merge "$pr" --repo "$REPO" --squash --delete-branch || echo "Could not merge #${pr}"
-          done
+  merge:
+    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-pr-auto-merge.yml@main
+    with:
+      tier3_regex: '^(\.github/|Cargo\.lock$|package\.json$|bun\.lock$|migrations/)'
