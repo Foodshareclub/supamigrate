@@ -12,6 +12,6 @@ permissions:
 
 jobs:
   hygiene:
-    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-repo-hygiene.yml@main
+    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-repo-hygiene.yml@c241aa46a9971ba6cb04e9d5fe09f5fcf65948ed # main
     with:
       stale_days: 7
