@@ -10,6 +10,6 @@ permissions:
 
 jobs:
   triage:
-    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-issue-triage.yml@f947c487921b00f866268d06535781b825278021 # main
+    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-issue-triage.yml@6f109785b8cf7b2b384c9470ca44a80b9f7ec4b5 # main
     with:
       use_studio_runner: false
