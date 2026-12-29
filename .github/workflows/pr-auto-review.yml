@@ -1,0 +1,57 @@
+name: PR Auto-Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  classify-and-review:
+    name: Classify Tier & Post Review
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 5
+    steps:
+      - name: Classify PR files against Tier 3 boundaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          files="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json files --jq '.files[].path')"
+          tier3_regex='^(\.github/|Cargo\.lock$|package\.json$|bun\.lock$|migrations/)'
+          tier3_hits="$(printf '%s\n' "$files" | grep -E "$tier3_regex" || true)"
+          file_count="$(printf '%s\n' "$files" | sed '/^$/d' | wc -l | tr -d ' ')"
+
+          if [ -n "$tier3_hits" ]; then
+            tier="Tier 3 (Human Review Required)"
+            verdict="HOLD — touches protected CI/lockfile/migration paths"
+          else
+            tier="Tier 1 (Auto-Merge Eligible when CI is green)"
+            verdict="APPROVE (pending green CI)"
+          fi
+
+          body="$(cat <<BODY
+          <!-- pr-auto-review -->
+          ### Automated PR Triage
+          - **Classification:** ${tier}
+          - **Verdict:** ${verdict}
+          - **Files changed:** ${file_count}
+          BODY
+          )"
+
+          if [ -n "$tier3_hits" ]; then
+            body="${body}
+          - **Protected paths touched:**
+          $(printf '%s\n' "$tier3_hits" | sed 's/^/  - `/; s/$/`/')"
+          fi
+
+          existing="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.body | contains("<!-- pr-auto-review -->")) | .id' | head -n 1 || true)"
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${existing}" -f body="$body" >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$body"
+          fi
