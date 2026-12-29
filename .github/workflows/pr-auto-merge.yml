@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   merge:
-    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-pr-auto-merge.yml@f947c487921b00f866268d06535781b825278021 # main
+    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-pr-auto-merge.yml@6f109785b8cf7b2b384c9470ca44a80b9f7ec4b5 # main
     with:
       use_hosted: true
       auto_handoff: false
