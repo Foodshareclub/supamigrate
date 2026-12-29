@@ -16,7 +16,7 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.conclusion == 'failure'
-    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-red-main-triage.yml@312508d4ed52908084454726de6fc67c07795731 # main
+    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-red-main-triage.yml@86381b000432917b92a66813f351a649b7b59dc5 # main
     with:
       use_studio_runner: false
       run_id: "${{ github.event.workflow_run.id }}"

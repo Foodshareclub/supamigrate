@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   review:
-    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-pr-auto-review.yml@312508d4ed52908084454726de6fc67c07795731 # main
+    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-pr-auto-review.yml@86381b000432917b92a66813f351a649b7b59dc5 # main
     with:
       use_studio_runner: false
       tier3_regex: '^(\.github/|Cargo\.lock$|package\.json$|bun\.lock$|migrations/)'
