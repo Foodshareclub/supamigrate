@@ -1,0 +1,24 @@
+name: Red-Main AI Triage
+
+on:
+  workflow_run:
+    workflows: ["Pipeline"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  triage:
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion == 'failure'
+    uses: Foodshareclub/foodshare-tools/.github/workflows/reusable-red-main-triage.yml@c241aa46a9971ba6cb04e9d5fe09f5fcf65948ed # main
+    with:
+      run_id: "${{ github.event.workflow_run.id }}"
+      workflow_name: "${{ github.event.workflow_run.name }}"
+      head_sha: "${{ github.event.workflow_run.head_sha }}"
+      run_url: "${{ github.event.workflow_run.html_url }}"
