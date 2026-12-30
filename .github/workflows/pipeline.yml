@@ -561,6 +561,7 @@ jobs:
     needs: [metadata, build]
     if: needs.metadata.outputs.is_release == 'true' && !inputs.dry_run
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
@@ -690,6 +691,7 @@ jobs:
       needs.metadata.outputs.is_prerelease == 'false' &&
       !inputs.dry_run
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: crates-io
 
     steps:
@@ -721,6 +723,7 @@ jobs:
     needs: [metadata, release, publish]
     if: always() && needs.metadata.outputs.is_release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Summary
@@ -845,6 +848,7 @@ jobs:
   backup-database:
     name: "💾 Backup › Database"
     runs-on: [self-hosted, Linux]
+    timeout-minutes: 20
     if: vars.ENABLE_BACKUPS == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     outputs:
       timestamp: ${{ steps.timestamp.outputs.timestamp }}
@@ -902,6 +906,7 @@ jobs:
   backup-rls-policies:
     name: "🔐 Backup › RLS Policies"
     runs-on: [self-hosted, Linux]
+    timeout-minutes: 15
     if: vars.ENABLE_BACKUPS == 'true'
     needs: backup-database
 
@@ -974,6 +979,7 @@ jobs:
   backup-triggers:
     name: "⚡ Backup › Triggers & Functions"
     runs-on: [self-hosted, Linux]
+    timeout-minutes: 15
     if: vars.ENABLE_BACKUPS == 'true'
     needs: [backup-rls-policies, backup-database]
 
@@ -1056,6 +1062,7 @@ jobs:
   backup-edge-functions:
     name: "🌐 Backup › Edge Functions"
     runs-on: [self-hosted, Linux]
+    timeout-minutes: 15
     if: vars.ENABLE_BACKUPS == 'true'
     needs: [backup-triggers, backup-database]
 
@@ -1122,6 +1129,7 @@ jobs:
   backup-auth-config:
     name: "🔑 Backup › Auth Config"
     runs-on: [self-hosted, Linux]
+    timeout-minutes: 15
     if: vars.ENABLE_BACKUPS == 'true'
     needs: backup-database
 
@@ -1175,6 +1183,7 @@ jobs:
   backup-secrets:
     name: "🔒 Backup › Edge Function Secrets"
     runs-on: [self-hosted, Linux]
+    timeout-minutes: 15
     if: vars.ENABLE_BACKUPS == 'true'
     needs: [backup-edge-functions, backup-database]
 
@@ -1216,6 +1225,7 @@ jobs:
   backup-cron-jobs:
     name: "⏰ Backup › Cron Jobs"
     runs-on: [self-hosted, Linux]
+    timeout-minutes: 15
     if: vars.ENABLE_BACKUPS == 'true'
     needs: backup-database
 
@@ -1277,6 +1287,7 @@ jobs:
   backup-upload:
     name: "☁️ Backup › Upload to R2"
     runs-on: [self-hosted, Linux]
+    timeout-minutes: 15
     if: vars.ENABLE_BACKUPS == 'true'
     needs: [backup-database, backup-rls-policies, backup-triggers, backup-edge-functions, backup-auth-config, backup-secrets, backup-cron-jobs]
 
